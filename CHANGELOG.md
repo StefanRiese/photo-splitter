@@ -6,6 +6,8 @@ project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.1.4] - 2026-12-01
+
 ### Changed
 - Debug builds are now optimised too (a scan took 12 s to load unoptimised, 0.3 s optimised).
 - GUI: the Process button is larger and always visible, pinned to the bottom of the side panel.
