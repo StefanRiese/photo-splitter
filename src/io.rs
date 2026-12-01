@@ -1,24 +1,47 @@
 //! File discovery and saving shared by the CLI and the GUI.
 
 use anyhow::{Context, Result, bail};
-use image::RgbImage;
 use std::path::{Path, PathBuf};
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, clap::ValueEnum)]
 pub enum Format {
+    /// Same format as the scan (PNG for formats we cannot write, like WebP/BMP)
+    Same,
     Jpg,
     Png,
     Tiff,
 }
 
 impl Format {
-    pub const ALL: [Format; 3] = [Format::Jpg, Format::Png, Format::Tiff];
+    pub const ALL: [Format; 4] = [Format::Same, Format::Jpg, Format::Png, Format::Tiff];
 
+    pub fn label(self) -> &'static str {
+        match self {
+            Format::Same => "same as scan",
+            Format::Jpg => "jpg",
+            Format::Png => "png",
+            Format::Tiff => "tiff",
+        }
+    }
+
+    /// Turn `Same` into a concrete format for a scan decoded from `source`.
+    pub fn resolve(self, source: Option<image::ImageFormat>) -> Format {
+        match self {
+            Format::Same => match source {
+                Some(image::ImageFormat::Jpeg) => Format::Jpg,
+                Some(image::ImageFormat::Tiff) => Format::Tiff,
+                _ => Format::Png,
+            },
+            f => f,
+        }
+    }
+
+    /// File extension; `Same` must be resolved first.
     pub fn ext(self) -> &'static str {
         match self {
             Format::Jpg => "jpg",
-            Format::Png => "png",
             Format::Tiff => "tif",
+            Format::Png | Format::Same => "png",
         }
     }
 }
@@ -51,17 +74,6 @@ pub fn collect(inputs: &[PathBuf]) -> Result<Vec<PathBuf>> {
     files.sort();
     files.dedup();
     Ok(files)
-}
-
-pub fn save(img: &RgbImage, path: &Path, fmt: Format, quality: u8) -> Result<()> {
-    match fmt {
-        Format::Jpg => {
-            let f = std::io::BufWriter::new(std::fs::File::create(path)?);
-            image::codecs::jpeg::JpegEncoder::new_with_quality(f, quality).encode_image(img)?;
-        }
-        _ => img.save(path)?,
-    }
-    Ok(())
 }
 
 /// Output file name for photo number `index` (1-based) of `scan`.

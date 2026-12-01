@@ -3,6 +3,9 @@ use image::RgbImage;
 use photo_splitter::detect::{DetectOptions, PhotoRect, detect};
 use photo_splitter::extract::extract;
 use photo_splitter::io::{self, Format};
+use photo_splitter::model::{Effect, Event, Hit, Item, Model, State};
+use photo_splitter::pipeline::{OutputOptions, write_photos};
+use photo_splitter::scan::Scan;
 use rayon::prelude::*;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -18,48 +21,6 @@ const PALETTE: [Color32; 6] = [
     Color32::from_rgb(190, 90, 220),
     Color32::from_rgb(40, 200, 200),
 ];
-
-#[derive(Clone, Copy)]
-struct Item {
-    rect: PhotoRect,
-    enabled: bool,
-}
-
-#[derive(Clone, PartialEq)]
-enum State {
-    Pending,
-    Busy,
-    Done,
-    Failed(String),
-}
-
-struct Entry {
-    path: PathBuf,
-    checked: bool,
-    state: State,
-    items: Vec<Item>,
-    /// The user edited the rectangles; do not overwrite them automatically.
-    manual: bool,
-}
-
-#[derive(Clone, PartialEq)]
-struct Settings {
-    threshold: u8,
-    min_size: f32,
-    bg_auto: bool,
-    bg: [u8; 3],
-}
-
-impl Settings {
-    fn opts(&self) -> DetectOptions {
-        DetectOptions {
-            threshold: self.threshold,
-            min_size: self.min_size,
-            background: (!self.bg_auto).then_some(self.bg),
-            ..Default::default()
-        }
-    }
-}
 
 enum Msg {
     Loaded {
@@ -80,6 +41,8 @@ enum Msg {
 struct Current {
     path: PathBuf,
     full: (u32, u32),
+    /// Decoded scan (8-bit), reused when detection is re-run.
+    img: Arc<RgbImage>,
     /// Downscaled copy used for the on-screen crop preview.
     small: RgbImage,
     tex: egui::TextureHandle,
@@ -101,11 +64,7 @@ struct Batch {
 }
 
 struct App {
-    entries: Vec<Entry>,
-    selected: Option<usize>,
-    sel_rect: Option<usize>,
-    settings: Settings,
-    generation: u32,
+    model: Model,
     inset: f32,
     format: Format,
     quality: u8,
@@ -113,8 +72,6 @@ struct App {
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
     current: Option<Current>,
-    /// Scan whose decode is currently in flight.
-    loading: Option<PathBuf>,
     crop_tex: Option<(String, egui::TextureHandle)>,
     zoom: f32,
     pan: Vec2,
@@ -126,24 +83,14 @@ impl App {
     fn new() -> Self {
         let (tx, rx) = channel();
         App {
-            entries: Vec::new(),
-            selected: None,
-            sel_rect: None,
-            settings: Settings {
-                threshold: 28,
-                min_size: 0.08,
-                bg_auto: true,
-                bg: [255, 255, 255],
-            },
-            generation: 0,
+            model: Model::new(),
             inset: 3.0,
-            format: Format::Jpg,
+            format: Format::Same,
             quality: 95,
             output: std::env::current_dir().unwrap_or_default().join("out"),
             tx,
             rx,
             current: None,
-            loading: None,
             crop_tex: None,
             zoom: 1.0,
             pan: Vec2::ZERO,
@@ -153,45 +100,52 @@ impl App {
     }
 
     fn add_paths(&mut self, paths: &[PathBuf]) {
-        let Ok(files) = io::collect(paths) else {
-            return;
-        };
-        for path in files {
-            if !self.entries.iter().any(|e| e.path == path) {
-                self.entries.push(Entry {
-                    path,
-                    checked: true,
-                    state: State::Pending,
-                    items: vec![],
-                    manual: false,
-                });
-            }
-        }
-        if self.selected.is_none() && !self.entries.is_empty() {
-            self.select(Some(0));
+        if let Ok(files) = io::collect(paths) {
+            self.model.add_files(files);
+            self.reset_view();
         }
     }
 
     fn select(&mut self, idx: Option<usize>) {
-        self.selected = idx;
-        self.sel_rect = None;
+        self.model.select(idx);
+        self.reset_view();
+    }
+
+    fn reset_view(&mut self) {
         self.zoom = 1.0;
         self.pan = Vec2::ZERO;
         self.crop_tex = None;
         self.drag = None;
     }
 
+    /// Start the work the model asks for.
+    fn run_effects(&mut self, ctx: &egui::Context, effects: Vec<Effect>) {
+        for effect in effects {
+            match effect {
+                Effect::Load(path) => self.spawn_load(ctx, path),
+                Effect::Detect(path) => {
+                    let cached = self
+                        .current
+                        .as_ref()
+                        .filter(|c| c.path == path)
+                        .map(|c| c.img.clone());
+                    self.spawn_detect(ctx, path, cached);
+                }
+            }
+        }
+    }
+
     fn spawn_load(&self, ctx: &egui::Context, path: PathBuf) {
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
         std::thread::spawn(move || {
-            let msg = match image::open(&path) {
-                Ok(i) => Msg::Loaded {
+            let msg = match Scan::open(&path) {
+                Ok(scan) => Msg::Loaded {
                     path,
-                    img: Arc::new(i.to_rgb8()),
+                    img: Arc::new(scan.into_rgb8()),
                 },
                 Err(e) => Msg::Failed {
                     path,
-                    err: e.to_string(),
+                    err: format!("{e:#}"),
                 },
             };
             let _ = tx.send(msg);
@@ -199,19 +153,17 @@ impl App {
         });
     }
 
-    fn spawn_detect(&mut self, ctx: &egui::Context, idx: usize, img: Option<Arc<RgbImage>>) {
-        let path = self.entries[idx].path.clone();
-        self.entries[idx].state = State::Busy;
+    fn spawn_detect(&self, ctx: &egui::Context, path: PathBuf, img: Option<Arc<RgbImage>>) {
         let (tx, ctx, opts, generation) = (
             self.tx.clone(),
             ctx.clone(),
-            self.settings.opts(),
-            self.generation,
+            self.model.settings.opts(),
+            self.model.generation,
         );
         std::thread::spawn(move || {
             let img = match img {
                 Some(i) => Ok(i),
-                None => image::open(&path).map(|i| Arc::new(i.to_rgb8())),
+                None => Scan::open(&path).map(|scan| Arc::new(scan.into_rgb8())),
             };
             let msg = match img {
                 Ok(i) => Msg::Detected {
@@ -221,7 +173,7 @@ impl App {
                 },
                 Err(e) => Msg::Failed {
                     path,
-                    err: e.to_string(),
+                    err: format!("{e:#}"),
                 },
             };
             let _ = tx.send(msg);
@@ -229,120 +181,61 @@ impl App {
         });
     }
 
-    fn analyze_all(&mut self, ctx: &egui::Context) {
-        let pending: Vec<usize> = (0..self.entries.len())
-            .filter(|&i| self.entries[i].state == State::Pending)
-            .collect();
-        for i in pending {
-            self.spawn_detect(ctx, i, None);
-        }
-    }
-
-    fn settings_changed(&mut self, ctx: &egui::Context) {
-        self.generation += 1;
-        for e in &mut self.entries {
-            if !e.manual {
-                e.state = State::Pending;
-                e.items.clear();
-            }
-        }
-        if let Some(i) = self.selected
-            && !self.entries[i].manual
-        {
-            self.spawn_detect(ctx, i, None);
-        }
-        self.sel_rect = None;
-    }
-
     fn handle_messages(&mut self, ctx: &egui::Context) {
         while let Ok(msg) = self.rx.try_recv() {
-            match msg {
+            let event = match msg {
                 Msg::Loaded { path, img } => {
-                    if self.loading.as_ref() == Some(&path) {
-                        self.loading = None;
+                    if self.model.selected_entry().map(|e| &e.path) == Some(&path) {
+                        self.show_scan(ctx, path.clone(), img);
                     }
-                    if self.selected.map(|i| &self.entries[i].path) != Some(&path) {
-                        continue;
-                    }
-                    let (fw, fh) = img.dimensions();
-                    let small = if fw.max(fh) > PREVIEW_MAX {
-                        let s = PREVIEW_MAX as f32 / fw.max(fh) as f32;
-                        image::imageops::resize(
-                            &*img,
-                            (fw as f32 * s).round() as u32,
-                            (fh as f32 * s).round() as u32,
-                            image::imageops::FilterType::Triangle,
-                        )
-                    } else {
-                        (*img).clone()
-                    };
-                    let color = egui::ColorImage::from_rgb(
-                        [small.width() as usize, small.height() as usize],
-                        small.as_raw(),
-                    );
-                    let tex = ctx.load_texture("scan", color, egui::TextureOptions::LINEAR);
-                    self.current = Some(Current {
-                        path,
-                        full: (fw, fh),
-                        small,
-                        tex,
-                    });
-                    let i = self.selected.unwrap();
-                    if self.entries[i].state == State::Pending {
-                        self.spawn_detect(ctx, i, Some(img));
-                    }
+                    Event::Loaded { path }
                 }
                 Msg::Detected {
                     path,
                     generation,
                     rects,
-                } => {
-                    let Some(e) = self.entries.iter_mut().find(|e| e.path == path) else {
-                        continue;
-                    };
-                    if e.manual || generation != self.generation {
-                        if e.state == State::Busy {
-                            e.state = State::Pending;
-                        }
-                        continue;
-                    }
-                    e.items = rects
-                        .into_iter()
-                        .map(|rect| Item {
-                            rect,
-                            enabled: true,
-                        })
-                        .collect();
-                    e.state = State::Done;
-                }
-                Msg::Failed { path, err } => {
-                    if self.loading.as_ref() == Some(&path) {
-                        self.loading = None;
-                    }
-                    if let Some(e) = self.entries.iter_mut().find(|e| e.path == path) {
-                        e.state = State::Failed(err);
-                    }
-                }
-            }
+                } => Event::Detected {
+                    path,
+                    generation,
+                    rects,
+                },
+                Msg::Failed { path, err } => Event::Failed { path, err },
+            };
+            let effects = self.model.on_event(event);
+            self.run_effects(ctx, effects);
         }
     }
 
+    /// Build the preview texture for a freshly decoded scan.
+    fn show_scan(&mut self, ctx: &egui::Context, path: PathBuf, img: Arc<RgbImage>) {
+        let (fw, fh) = img.dimensions();
+        let small = if fw.max(fh) > PREVIEW_MAX {
+            let s = PREVIEW_MAX as f32 / fw.max(fh) as f32;
+            image::imageops::resize(
+                &*img,
+                (fw as f32 * s).round() as u32,
+                (fh as f32 * s).round() as u32,
+                image::imageops::FilterType::Triangle,
+            )
+        } else {
+            (*img).clone()
+        };
+        let color = egui::ColorImage::from_rgb(
+            [small.width() as usize, small.height() as usize],
+            small.as_raw(),
+        );
+        let tex = ctx.load_texture("scan", color, egui::TextureOptions::LINEAR);
+        self.current = Some(Current {
+            path,
+            full: (fw, fh),
+            img,
+            small,
+            tex,
+        });
+    }
+
     fn start_batch(&mut self, ctx: &egui::Context) {
-        let jobs: Vec<(PathBuf, Option<Vec<PhotoRect>>)> = self
-            .entries
-            .iter()
-            .filter(|e| e.checked)
-            .map(|e| {
-                let rects = (e.state == State::Done).then(|| {
-                    e.items
-                        .iter()
-                        .filter(|i| i.enabled)
-                        .map(|i| i.rect)
-                        .collect()
-                });
-                (e.path.clone(), rects)
-            })
-            .collect();
+        let jobs = self.model.batch_jobs();
         if jobs.is_empty() {
             return;
         }
@@ -361,14 +254,12 @@ impl App {
             batch.finished.clone(),
             batch.errors.clone(),
         );
-        let (opts, inset, fmt, quality, out, ctx) = (
-            self.settings.opts(),
-            self.inset,
-            self.format,
-            self.quality,
-            self.output.clone(),
-            ctx.clone(),
-        );
+        let out_opts = OutputOptions {
+            format: self.format,
+            quality: self.quality,
+            inset: self.inset,
+        };
+        let (opts, out, ctx) = (self.model.settings.opts(), self.output.clone(), ctx.clone());
         std::thread::spawn(move || {
             if let Err(e) = std::fs::create_dir_all(&out) {
                 errors
@@ -389,7 +280,7 @@ impl App {
             pool.install(|| {
                 jobs.par_iter().for_each(|(path, rects)| {
                     if !cancel.load(Ordering::SeqCst) {
-                        match process(path, rects.as_deref(), &opts, inset, fmt, quality, &out) {
+                        match process(path, rects.as_deref(), &opts, &out_opts, &out) {
                             Ok(n) => {
                                 saved.fetch_add(n, Ordering::SeqCst);
                             }
@@ -438,26 +329,15 @@ fn process(
     path: &Path,
     rects: Option<&[PhotoRect]>,
     opts: &DetectOptions,
-    inset: f32,
-    fmt: Format,
-    quality: u8,
+    out_opts: &OutputOptions,
     out: &Path,
 ) -> anyhow::Result<usize> {
-    let img = image::open(path)?.to_rgb8();
+    let scan = Scan::open(path)?;
     let rects = match rects {
         Some(r) => r.to_vec(),
-        None => detect(&img, opts),
+        None => detect(&scan.rgb8(), opts),
     };
-    for (i, r) in rects.iter().enumerate() {
-        let crop = extract(&img, r, inset);
-        io::save(
-            &crop,
-            &out.join(io::output_name(path, i + 1, fmt)),
-            fmt,
-            quality,
-        )?;
-    }
-    Ok(rects.len())
+    write_photos(&scan, path, &rects, out, out_opts)
 }
 
 impl eframe::App for App {
@@ -476,20 +356,12 @@ impl eframe::App for App {
             self.add_paths(&dropped);
         }
 
-        // Load the selected scan if it is not loaded yet.
-        if let Some(i) = self.selected {
-            let path = self.entries[i].path.clone();
-            if self.current.as_ref().is_none_or(|c| c.path != path)
-                && !matches!(self.entries[i].state, State::Failed(_))
-            {
-                self.current = None;
-                // One decode per scan: `loading` stops us respawning every frame.
-                if self.loading.as_ref() != Some(&path) {
-                    self.loading = Some(path.clone());
-                    self.spawn_load(&ctx, path);
-                }
-            }
+        // The model asks for a decode when the selected scan is not on screen yet.
+        let effects = self.model.tick();
+        if self.model.current() != self.current.as_ref().map(|c| &c.path) {
+            self.current = None;
         }
+        self.run_effects(&ctx, effects);
 
         egui::Panel::top("top").show(ui, |ui| {
             ui.horizontal(|ui| {
@@ -505,25 +377,18 @@ impl eframe::App for App {
                 {
                     self.add_paths(&[f]);
                 }
-                if ui.button("Remove selected").clicked()
-                    && let Some(i) = self.selected
-                {
-                    self.entries.remove(i);
-                    self.current = None;
-                    self.select(if self.entries.is_empty() {
-                        None
-                    } else {
-                        Some(i.min(self.entries.len() - 1))
-                    });
+                if ui.button("Remove selected").clicked() {
+                    self.model.remove_selected();
+                    self.reset_view();
                 }
                 if ui.button("Clear").clicked() {
-                    self.entries.clear();
-                    self.current = None;
-                    self.select(None);
+                    self.model.clear();
+                    self.reset_view();
                 }
                 ui.separator();
                 if ui.button("Analyze all").clicked() {
-                    self.analyze_all(&ctx);
+                    let effects = self.model.analyze_all();
+                    self.run_effects(&ctx, effects);
                 }
                 ui.label("Tip: drop files onto the window.");
             });
@@ -536,34 +401,25 @@ impl eframe::App for App {
                 ui.horizontal(|ui| {
                     ui.heading("Scans");
                     if ui.small_button("all").clicked() {
-                        self.entries.iter_mut().for_each(|e| e.checked = true);
+                        self.model.set_all_checked(true);
                     }
                     if ui.small_button("none").clicked() {
-                        self.entries.iter_mut().for_each(|e| e.checked = false);
+                        self.model.set_all_checked(false);
                     }
                 });
                 ui.separator();
-                if self.entries.is_empty() {
+                if self.model.entries.is_empty() {
                     ui.label("No scans yet. Add files or a folder.");
                 }
                 let mut clicked = None;
                 egui::ScrollArea::vertical().show(ui, |ui| {
-                    for (i, e) in self.entries.iter_mut().enumerate() {
+                    for (i, e) in self.model.entries.iter_mut().enumerate() {
                         ui.horizontal(|ui| {
                             ui.checkbox(&mut e.checked, "");
                             let name = e.path.file_name().and_then(|n| n.to_str()).unwrap_or("?");
-                            let status = match &e.state {
-                                State::Pending => "–".to_string(),
-                                State::Busy => "…".to_string(),
-                                State::Done => {
-                                    let n = e.items.len();
-                                    let warn = e.items.iter().any(|i| i.rect.fill < 0.85);
-                                    format!("{n}{}", if warn { " ⚠" } else { "" })
-                                }
-                                State::Failed(_) => "error".to_string(),
-                            };
+                            let status = e.status();
                             let r = ui.selectable_label(
-                                self.selected == Some(i),
+                                self.model.selected == Some(i),
                                 format!("{name}   [{status}]"),
                             );
                             let r = match &e.state {
@@ -577,7 +433,7 @@ impl eframe::App for App {
                     }
                 });
                 if let Some(i) = clicked
-                    && self.selected != Some(i)
+                    && self.model.selected != Some(i)
                 {
                     self.select(Some(i));
                 }
@@ -593,76 +449,92 @@ impl eframe::App for App {
                     ui.heading("Detection");
                     changed |= ui
                         .add(
-                            egui::Slider::new(&mut self.settings.threshold, 5..=120)
+                            egui::Slider::new(&mut self.model.settings.threshold, 5..=120)
                                 .text("threshold"),
                         )
                         .changed();
                     changed |= ui
                         .add(
-                            egui::Slider::new(&mut self.settings.min_size, 0.02..=0.5)
+                            egui::Slider::new(&mut self.model.settings.min_size, 0.02..=0.5)
                                 .text("min size"),
                         )
                         .changed();
                     changed |= ui
-                        .checkbox(&mut self.settings.bg_auto, "Background: auto from border")
+                        .checkbox(
+                            &mut self.model.settings.bg_auto,
+                            "Background: auto from border",
+                        )
                         .changed();
-                    if !self.settings.bg_auto {
-                        changed |= ui.color_edit_button_srgb(&mut self.settings.bg).changed();
+                    if !self.model.settings.bg_auto {
+                        changed |= ui
+                            .color_edit_button_srgb(&mut self.model.settings.bg)
+                            .changed();
                     }
                     ui.add(egui::Slider::new(&mut self.inset, 0.0..=30.0).text("inset px"));
                     ui.small("Photos edited by hand keep their rectangles when settings change.");
                     ui.separator();
 
                     ui.heading("Photos in this scan");
-                    if let Some(si) = self.selected {
-                        let mut remove = None;
-                        let (fw, fh) = self.current.as_ref().map_or((1000, 1000), |c| c.full);
-                        let entry = &mut self.entries[si];
-                        for (i, it) in entry.items.iter_mut().enumerate() {
-                            ui.horizontal(|ui| {
-                                ui.checkbox(&mut it.enabled, "");
-                                let t = format!(
-                                    "{} – {:.0}×{:.0}, {:+.1}°",
-                                    i + 1,
-                                    it.rect.width,
-                                    it.rect.height,
-                                    it.rect.angle_deg()
-                                );
-                                if ui.selectable_label(self.sel_rect == Some(i), t).clicked() {
-                                    self.sel_rect = Some(i);
-                                }
-                            });
-                        }
-                        ui.horizontal(|ui| {
-                            if ui.button("Add rectangle").clicked() {
-                                let (w, h) = (fw as f32 * 0.3, fh as f32 * 0.3);
-                                entry.items.push(Item {
-                                    rect: PhotoRect::new(
-                                        (fw as f32 / 2.0, fh as f32 / 2.0),
-                                        w,
-                                        h,
-                                        0.0,
-                                    ),
-                                    enabled: true,
+                    if self.model.selected.is_some() {
+                        let size = self.current.as_ref().map_or((1000, 1000), |c| c.full);
+                        let sel = self.model.sel_rect;
+                        let mut new_sel = None;
+                        if let Some(entry) = self.model.selected_entry_mut() {
+                            for (i, it) in entry.items.iter_mut().enumerate() {
+                                ui.horizontal(|ui| {
+                                    ui.checkbox(&mut it.enabled, "");
+                                    let t = format!(
+                                        "{} – {:.0}×{:.0}, {:+.1}°",
+                                        i + 1,
+                                        it.rect.width,
+                                        it.rect.height,
+                                        it.rect.angle_deg()
+                                    );
+                                    if ui.selectable_label(sel == Some(i), t).clicked() {
+                                        new_sel = Some(i);
+                                    }
                                 });
-                                entry.manual = true;
-                                entry.state = State::Done;
-                                self.sel_rect = Some(entry.items.len() - 1);
                             }
-                            if ui.button("Delete").clicked() {
-                                remove = self.sel_rect;
-                            }
-                            if ui.button("Re-detect").clicked() {
-                                reset = true;
-                            }
-                        });
-                        if let Some(i) = remove.filter(|&i| i < entry.items.len()) {
-                            entry.items.remove(i);
-                            entry.manual = true;
-                            self.sel_rect = None;
                         }
-                        if let Some(i) = self.sel_rect.filter(|&i| i < entry.items.len()) {
-                            let mut a = entry.items[i].rect.angle_deg();
+                        if new_sel.is_some() {
+                            self.model.sel_rect = new_sel;
+                        }
+                        let has_sel = self.model.sel_rect.is_some();
+                        let (mut add, mut delete, mut ccw, mut cw) = (false, false, false, false);
+                        ui.horizontal(|ui| {
+                            add = ui.button("Add rectangle").clicked();
+                            delete = ui
+                                .add_enabled(has_sel, egui::Button::new("Delete"))
+                                .clicked();
+                            reset |= ui.button("Re-detect").clicked();
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("Rotate selected:");
+                            ccw = ui
+                                .add_enabled(has_sel, egui::Button::new("⟲ 90°"))
+                                .clicked();
+                            cw = ui
+                                .add_enabled(has_sel, egui::Button::new("⟳ 90°"))
+                                .clicked();
+                        });
+                        if add {
+                            self.model.add_rect(size);
+                        }
+                        if delete {
+                            self.model.delete_selected_rect();
+                        }
+                        if ccw {
+                            self.model.rotate_selected(false);
+                        }
+                        if cw {
+                            self.model.rotate_selected(true);
+                        }
+                        let item = self
+                            .model
+                            .sel_rect
+                            .and_then(|i| self.model.selected_entry()?.items.get(i).copied());
+                        if let Some(item) = item {
+                            let mut a = item.rect.angle_deg();
                             if ui
                                 .add(
                                     egui::DragValue::new(&mut a)
@@ -672,11 +544,14 @@ impl eframe::App for App {
                                 )
                                 .changed()
                             {
-                                entry.items[i].rect.set_angle_deg(a);
-                                entry.manual = true;
+                                self.model.set_selected_angle(a);
                             }
-                            let it = entry.items[i];
-                            if let Some(tex) = self.crop_preview(&ctx, it) {
+                            let item = self
+                                .model
+                                .sel_rect
+                                .and_then(|i| self.model.selected_entry()?.items.get(i).copied())
+                                .unwrap_or(item);
+                            if let Some(tex) = self.crop_preview(&ctx, item) {
                                 ui.add(
                                     egui::Image::new(&tex)
                                         .max_size(Vec2::new(ui.available_width(), 260.0))
@@ -697,18 +572,18 @@ impl eframe::App for App {
                         self.output = f;
                     }
                     egui::ComboBox::from_label("format")
-                        .selected_text(self.format.ext())
+                        .selected_text(self.format.label())
                         .show_ui(ui, |ui| {
                             for f in Format::ALL {
-                                ui.selectable_value(&mut self.format, f, f.ext());
+                                ui.selectable_value(&mut self.format, f, f.label());
                             }
                         });
-                    if self.format == Format::Jpg {
+                    if matches!(self.format, Format::Jpg | Format::Same) {
                         ui.add(egui::Slider::new(&mut self.quality, 50..=100).text("quality"));
                     }
                     ui.separator();
 
-                    let n = self.entries.iter().filter(|e| e.checked).count();
+                    let n = self.model.entries.iter().filter(|e| e.checked).count();
                     let running = self
                         .batch
                         .as_ref()
@@ -744,14 +619,13 @@ impl eframe::App for App {
                     }
                 });
             });
-        if reset && let Some(i) = self.selected {
-            self.entries[i].manual = false;
-            self.entries[i].items.clear();
-            self.sel_rect = None;
-            self.spawn_detect(&ctx, i, None);
+        if reset {
+            let effects = self.model.redetect_selected();
+            self.run_effects(&ctx, effects);
         }
         if changed {
-            self.settings_changed(&ctx);
+            let effects = self.model.settings_changed();
+            self.run_effects(&ctx, effects);
         }
 
         egui::CentralPanel::default().show(ui, |ui| self.preview(ui));
@@ -762,7 +636,7 @@ impl App {
     fn preview(&mut self, ui: &mut egui::Ui) {
         let (resp, painter) = ui.allocate_painter(ui.available_size(), Sense::click_and_drag());
         let Some(cur) = &self.current else {
-            let msg = match self.selected.map(|i| &self.entries[i].state) {
+            let msg = match self.model.selected.map(|i| &self.model.entries[i].state) {
                 Some(State::Failed(e)) => format!("Cannot open image: {e}"),
                 Some(_) => "Loading…".to_string(),
                 None => "Select a scan on the left.".to_string(),
@@ -805,61 +679,32 @@ impl App {
             Color32::WHITE,
         );
 
-        let Some(si) = self.selected else { return };
-        let sel_rect = self.sel_rect;
-
-        // Interaction.
-        let handle_r = 9.0;
-        let hit = |items: &[Item], p: Pos2| -> Option<Drag> {
-            if let Some(i) = sel_rect.filter(|&i| i < items.len()) {
-                for (c, corner) in items[i].rect.corners().iter().enumerate() {
-                    if to_screen(*corner).distance(p) <= handle_r + 3.0 {
-                        return Some(Drag::Corner(i, c));
-                    }
-                }
-            }
-            (0..items.len())
-                .rev()
-                .find(|&i| items[i].rect.contains(to_img(p)))
-                .map(Drag::Move)
+        let Some(si) = self.model.selected else {
+            return;
         };
+
+        // Interaction; hit testing and editing live in the (tested) model.
+        let handle_r = 9.0;
+        let tolerance = (handle_r + 3.0) / k;
         if resp.drag_started()
             && let Some(p) = resp.interact_pointer_pos()
         {
-            let h = hit(&self.entries[si].items, p);
-            self.drag = Some(h.unwrap_or(Drag::Pan));
+            self.drag = Some(match self.model.hit_test(to_img(p), tolerance) {
+                Some(Hit::Move(i)) => Drag::Move(i),
+                Some(Hit::Corner(i, c)) => Drag::Corner(i, c),
+                None => Drag::Pan,
+            });
             if let Some(Drag::Move(i) | Drag::Corner(i, _)) = &self.drag {
-                self.sel_rect = Some(*i);
+                self.model.sel_rect = Some(*i);
             }
         }
         if resp.dragged() {
             let delta = resp.drag_delta();
             let ptr = resp.interact_pointer_pos().map(to_img);
-            let entry = &mut self.entries[si];
             match (&self.drag, ptr) {
                 (Some(Drag::Pan), _) => self.pan += delta,
-                (Some(Drag::Move(i)), _) if *i < entry.items.len() => {
-                    let r = &mut entry.items[*i].rect;
-                    r.center = (r.center.0 + delta.x / k, r.center.1 + delta.y / k);
-                    entry.manual = true;
-                }
-                (Some(Drag::Corner(i, c)), Some(p)) if *i < entry.items.len() => {
-                    let r = &mut entry.items[*i].rect;
-                    let (sx, sy) = [(-1.0f32, -1.0f32), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)][*c];
-                    let (lx, ly) = r.to_local(p);
-                    let (ox, oy) = (-sx * r.width / 2.0, -sy * r.height / 2.0);
-                    let (nw, nh) = ((lx - ox).abs().max(8.0), (ly - oy).abs().max(8.0));
-                    // New centre: midpoint between fixed corner and dragged corner.
-                    let cx = ox + sx * nw / 2.0;
-                    let cy = oy + sy * nh / 2.0;
-                    r.center = (
-                        r.center.0 + r.u.0 * cx + r.v.0 * cy,
-                        r.center.1 + r.u.1 * cx + r.v.1 * cy,
-                    );
-                    r.width = nw;
-                    r.height = nh;
-                    entry.manual = true;
-                }
+                (Some(Drag::Move(i)), _) => self.model.move_rect(*i, delta.x / k, delta.y / k),
+                (Some(Drag::Corner(i, c)), Some(p)) => self.model.drag_corner(*i, *c, p),
                 _ => {}
             }
         }
@@ -869,9 +714,9 @@ impl App {
         if resp.clicked()
             && let Some(p) = resp.interact_pointer_pos()
         {
-            self.sel_rect = match hit(&self.entries[si].items, p) {
-                Some(Drag::Move(i) | Drag::Corner(i, _)) => Some(i),
-                _ => None,
+            self.model.sel_rect = match self.model.hit_test(to_img(p), tolerance) {
+                Some(Hit::Move(i) | Hit::Corner(i, _)) => Some(i),
+                None => None,
             };
         }
         if resp.double_clicked() {
@@ -880,13 +725,17 @@ impl App {
         }
 
         // Draw rectangles.
-        for (i, it) in self.entries[si].items.iter().enumerate() {
+        for (i, it) in self.model.entries[si].items.iter().enumerate() {
             let color = if it.enabled {
                 PALETTE[i % PALETTE.len()]
             } else {
                 Color32::GRAY
             };
-            let width = if self.sel_rect == Some(i) { 3.0 } else { 2.0 };
+            let width = if self.model.sel_rect == Some(i) {
+                3.0
+            } else {
+                2.0
+            };
             let c = it.rect.corners().map(to_screen);
             painter.add(egui::Shape::closed_line(
                 c.to_vec(),
@@ -907,7 +756,23 @@ impl App {
                 color.gamma_multiply(0.85),
             );
             painter.galley(pos, galley, Color32::WHITE);
-            if self.sel_rect == Some(i) {
+            // Arrow at the top edge of the *output* photo, so rotations are visible.
+            let (ou, ov, _, oh) = it.rect.oriented();
+            let top = to_screen((
+                it.rect.center.0 - ov.0 * oh / 2.0,
+                it.rect.center.1 - ov.1 * oh / 2.0,
+            ));
+            let (down, side) = (Vec2::new(ov.0, ov.1), Vec2::new(ou.0, ou.1));
+            painter.add(egui::Shape::convex_polygon(
+                vec![
+                    top + down * 9.0,
+                    top + down * 25.0 + side * 9.0,
+                    top + down * 25.0 - side * 9.0,
+                ],
+                color,
+                Stroke::new(1.0, Color32::WHITE),
+            ));
+            if self.model.sel_rect == Some(i) {
                 for p in c {
                     let r = Rect::from_center_size(p, Vec2::splat(handle_r * 1.6));
                     painter.rect_filled(r, 2.0, Color32::WHITE);
@@ -915,7 +780,7 @@ impl App {
                 }
             }
         }
-        if self.entries[si].items.is_empty() && self.entries[si].state == State::Done {
+        if self.model.entries[si].items.is_empty() && self.model.entries[si].state == State::Done {
             painter.text(
                 area.center(),
                 egui::Align2::CENTER_CENTER,

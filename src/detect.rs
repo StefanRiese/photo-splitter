@@ -27,6 +27,8 @@ pub struct PhotoRect {
     pub height: f32,
     /// Blob area / rectangle area; low values hint at touching photos.
     pub fill: f32,
+    /// Extra clockwise quarter turns (0..=3) applied to the extracted photo.
+    pub quarters: u8,
 }
 
 impl PhotoRect {
@@ -190,6 +192,7 @@ pub fn detect(img: &RgbImage, opts: &DetectOptions) -> Vec<PhotoRect> {
             width: wlen / scale,
             height: hlen / scale,
             fill: areas[l] as f32 / (l1 * l2).max(1.0),
+            quarters: 0,
         });
     }
     // Reading order: top-to-bottom, then left-to-right.
@@ -214,6 +217,7 @@ impl PhotoRect {
             width,
             height,
             fill: 1.0,
+            quarters: 0,
         };
         r.set_angle_deg(angle_deg);
         r
@@ -249,6 +253,25 @@ impl PhotoRect {
     pub fn contains(&self, p: (f32, f32)) -> bool {
         let (lx, ly) = self.to_local(p);
         lx.abs() <= self.width / 2.0 && ly.abs() <= self.height / 2.0
+    }
+
+    pub fn rotate_cw(&mut self) {
+        self.quarters = (self.quarters + 1) % 4;
+    }
+
+    pub fn rotate_ccw(&mut self) {
+        self.quarters = (self.quarters + 3) % 4;
+    }
+
+    /// The extraction frame after the quarter turns: `(u, v, width, height)` where `u` is the
+    /// output's x axis and `v` its y axis, both expressed in scan coordinates.
+    /// One clockwise turn maps `(u, v, w, h)` to `(-v, u, h, w)`.
+    pub fn oriented(&self) -> ((f32, f32), (f32, f32), f32, f32) {
+        let (mut u, mut v, mut w, mut h) = (self.u, self.v, self.width, self.height);
+        for _ in 0..self.quarters % 4 {
+            (u, v, w, h) = ((-v.0, -v.1), u, h, w);
+        }
+        (u, v, w, h)
     }
 
     /// The same rectangle for an image scaled by `s`.

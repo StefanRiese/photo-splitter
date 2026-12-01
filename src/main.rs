@@ -5,14 +5,15 @@
 #[cfg(feature = "gui")]
 mod gui;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 use clap::Parser;
 use rayon::prelude::*;
 use std::path::{Path, PathBuf};
 
 use photo_splitter::detect::{DetectOptions, detect};
-use photo_splitter::extract;
-use photo_splitter::io::{Format, collect, output_name, save};
+use photo_splitter::io::{Format, collect, output_name};
+use photo_splitter::pipeline::{OutputOptions, write_photos};
+use photo_splitter::scan::Scan;
 
 /// Split flatbed scans containing several photos into individual, deskewed photos.
 #[derive(Parser)]
@@ -29,9 +30,13 @@ struct Cli {
     #[arg(short, long, default_value = "out")]
     output: PathBuf,
 
-    /// Output format
-    #[arg(short, long, value_enum, default_value = "jpg")]
+    /// Output format (default: same as the scan; JPEG output uses full-resolution chroma)
+    #[arg(short, long, value_enum, default_value = "same")]
     format: Format,
+
+    /// Rotate every photo clockwise by 0, 90, 180 or 270 degrees
+    #[arg(long, default_value_t = 0, value_parser = parse_rotate)]
+    rotate: u16,
 
     /// JPEG quality (1-100)
     #[arg(short, long, default_value_t = 95)]
@@ -58,6 +63,13 @@ struct Cli {
     dry_run: bool,
 }
 
+fn parse_rotate(s: &str) -> Result<u16, String> {
+    match s.parse::<u16>() {
+        Ok(d @ (0 | 90 | 180 | 270)) => Ok(d),
+        _ => Err("expected 0, 90, 180 or 270".into()),
+    }
+}
+
 fn parse_hex(s: &str) -> Result<[u8; 3], String> {
     let s = s.trim_start_matches('#');
     if s.len() != 6 {
@@ -68,21 +80,23 @@ fn parse_hex(s: &str) -> Result<[u8; 3], String> {
 }
 
 fn process(file: &Path, cli: &Cli) -> Result<usize> {
-    let img = image::open(file)
-        .with_context(|| format!("opening {}", file.display()))?
-        .to_rgb8();
+    let scan = Scan::open(file)?;
     let opts = DetectOptions {
         threshold: cli.threshold,
         min_size: cli.min_size,
         background: cli.background,
         ..Default::default()
     };
-    let rects = detect(&img, &opts);
+    let mut rects = detect(&scan.rgb8(), &opts);
+    for r in &mut rects {
+        r.quarters = (r.quarters + (cli.rotate / 90) as u8) % 4;
+    }
+    let fmt = cli.format.resolve(scan.format);
     let mut log = format!("{}: {} photo(s)\n", file.display(), rects.len());
     for (i, r) in rects.iter().enumerate() {
-        let name = output_name(file, i + 1, cli.format);
         log += &format!(
-            "  {name}: {:.0}x{:.0}px, tilt {:+.1}°{}\n",
+            "  {}: {:.0}x{:.0}px, tilt {:+.1}°{}\n",
+            output_name(file, i + 1, fmt),
             r.width,
             r.height,
             r.angle_deg(),
@@ -92,10 +106,14 @@ fn process(file: &Path, cli: &Cli) -> Result<usize> {
                 ""
             }
         );
-        if !cli.dry_run {
-            let crop = extract::extract(&img, r, cli.inset);
-            save(&crop, &cli.output.join(&name), cli.format, cli.quality)?;
-        }
+    }
+    if !cli.dry_run {
+        let out = OutputOptions {
+            format: cli.format,
+            quality: cli.quality,
+            inset: cli.inset,
+        };
+        write_photos(&scan, file, &rects, &cli.output, &out)?;
     }
     print!("{log}");
     Ok(rects.len())

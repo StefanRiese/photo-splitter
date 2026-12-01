@@ -19,6 +19,8 @@ rotated upright and saved as its own file.
 - Detects multiple photos per scan, including tilted ones (minimum-area rotated rectangle).
 - Straightens each photo and trims the thin scanner-bed fringe.
 - Batch processing of many scans (files and/or folders), in parallel.
+- Rotate photos by 90° steps (GUI buttons, `--rotate` in the CLI).
+- Keeps scan quality: 16-bit data, colour profile and DPI.
 - GUI with a file list, a split preview (a numbered rectangle around every detected photo),
   live-adjustable detection settings, a crop preview and manual correction of rectangles.
 - Output as JPG, PNG or TIFF.
@@ -71,11 +73,22 @@ photo-splitter scans/ -f png --background 000000
 
 Output files are named `<scan>_01.jpg`, `<scan>_02.jpg`, … in reading order.
 
+## Image quality
+
+Photos are resampled once, directly from the original scan data:
+
+- untilted photos are copied pixel-exactly; tilted ones use bicubic (Catmull-Rom) resampling;
+- 16-bit scans stay 16-bit with PNG and TIFF output (JPEG is always 8-bit);
+- the scan's ICC colour profile and DPI are written to the photos (JPEG, PNG, TIFF);
+- JPEG output keeps full-resolution colour (no chroma subsampling);
+- the default output format is the scan's own format. Use PNG or TIFF to avoid JPEG re-compression.
+
 | Option | Default | Meaning |
 |---|---|---|
 | `-o, --output` | `out` | output directory |
-| `-f, --format` | `jpg` | `jpg`, `png` or `tiff` |
+| `-f, --format` | `same` | `same` (as the scan), `jpg`, `png` or `tiff` |
 | `-q, --quality` | `95` | JPEG quality |
+| `--rotate` | `0` | rotate every photo clockwise by 90, 180 or 270 degrees |
 | `-t, --threshold` | `28` | colour difference from the scanner bed that counts as photo |
 | `--min-size` | `0.08` | minimum photo side as a fraction of the scan's shorter side |
 | `--inset` | `3` | pixels trimmed from each photo edge |

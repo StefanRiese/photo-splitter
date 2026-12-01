@@ -12,6 +12,18 @@ project uses [Semantic Versioning](https://semver.org/).
 - GUI and CLI are now one binary, `photo-splitter`: no arguments opens the GUI, arguments run
   the CLI, `--gui` opens the GUI with files preloaded. Release packages contain a single program.
 
+### Added
+- Rotate photos by 90° steps: buttons in the GUI (an arrow marks the top edge of each photo),
+  `--rotate` in the CLI.
+- Output format "same as scan" (new default).
+
+### Improved
+- Image quality: single bicubic resampling from the original data, pixel-exact copy of untilted
+  photos, 16-bit scans stay 16-bit (PNG/TIFF), ICC profile and DPI carried over, JPEG output
+  without chroma subsampling, TIFF output with LZW compression.
+- GUI logic (file list, loading, detection state, rectangle editing) moved into a tested
+  `model` module; 27 unit tests and 7 quality tests added.
+
 ### Fixed
 - Windows: no console window behind the GUI; CLI output still works from a terminal.
 
