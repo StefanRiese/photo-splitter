@@ -6,6 +6,16 @@ project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-01
+
+### Fixed
+- GUI: scans could load endlessly or never. Image loading is now tracked separately from
+  detection, so each scan is decoded once.
+- GUI accepts files and folders as command-line arguments.
+
+### Changed
+- CI uses Node 24 based GitHub Actions.
+
 ## [0.1.0] - 2026-12-01
 
 ### Added
