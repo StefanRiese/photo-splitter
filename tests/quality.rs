@@ -186,5 +186,8 @@ fn opens_ycbcr_tiff() {
     let scan = photo_splitter::scan::Scan::open(&path).unwrap();
     let rgb = scan.rgb8();
     assert_eq!(rgb.dimensions(), (8, 6));
-    assert!(rgb.pixels().all(|p| p.0.iter().all(|&c| c.abs_diff(128) <= 1)));
+    assert!(
+        rgb.pixels()
+            .all(|p| p.0.iter().all(|&c| c.abs_diff(128) <= 1))
+    );
 }

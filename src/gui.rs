@@ -38,6 +38,8 @@ enum Msg {
     },
 }
 
+const PROCESS_BUTTON_H: f32 = 48.0;
+
 struct Current {
     path: PathBuf,
     full: (u32, u32),
@@ -77,6 +79,14 @@ struct App {
     pan: Vec2,
     drag: Option<Drag>,
     batch: Option<Batch>,
+    /// Height of the settings panel content without the crop preview (last frame).
+    side_fixed_h: f32,
+    /// Height of the always-visible Process strip (last frame).
+    side_bottom_h: f32,
+    /// Height of the settings below the crop preview (last frame).
+    side_below_h: f32,
+    /// Height/width of the displayed crop preview (0 = none shown).
+    preview_aspect: f32,
 }
 
 impl App {
@@ -88,6 +98,10 @@ impl App {
             format: Format::Same,
             quality: 95,
             output: std::env::current_dir().unwrap_or_default().join("out"),
+            side_fixed_h: 0.0,
+            side_bottom_h: 0.0,
+            side_below_h: 0.0,
+            preview_aspect: 0.0,
             tx,
             rx,
             current: None,
@@ -441,10 +455,67 @@ impl eframe::App for App {
 
         let mut changed = false;
         let mut reset = false;
+        // Widening the panel makes the preview taller; stop before the Process button
+        // would be pushed off the bottom.
+        const SIDE_CHROME: f32 = 40.0;
+        const SIDE_MIN: f32 = 280.0;
+        let max_w = if self.preview_aspect > 0.0 {
+            ((ui.available_height() - self.side_bottom_h - self.side_fixed_h) / self.preview_aspect
+                + SIDE_CHROME)
+                .max(SIDE_MIN)
+        } else {
+            f32::INFINITY
+        };
         egui::Panel::right("settings")
             .default_size(280.0)
+            .size_range(egui::Rangef::new(200.0, max_w))
             .resizable(true)
             .show(ui, |ui| {
+                // Always visible: the Process button sits in a fixed strip below the scroll area.
+                let strip = egui::Panel::bottom("process").show(ui, |ui| {
+                    let n = self.model.entries.iter().filter(|e| e.checked).count();
+                    let running = self
+                        .batch
+                        .as_ref()
+                        .is_some_and(|b| !b.finished.load(Ordering::SeqCst));
+                    let label = egui::RichText::new(format!("Process {n} checked scan(s)"))
+                        .size(18.0)
+                        .strong();
+                    if ui
+                        .add_enabled(
+                            n > 0 && !running,
+                            egui::Button::new(label)
+                                .min_size(egui::vec2(ui.available_width(), PROCESS_BUTTON_H))
+                                .fill(Color32::from_rgb(40, 110, 200)),
+                        )
+                        .clicked()
+                    {
+                        self.start_batch(&ctx);
+                    }
+                    if let Some(b) = &self.batch {
+                        let done = b.done.load(Ordering::SeqCst);
+                        ui.add(
+                            egui::ProgressBar::new(done as f32 / b.total as f32)
+                                .text(format!("{done}/{}", b.total)),
+                        );
+                        if running {
+                            if ui.button("Cancel").clicked() {
+                                b.cancel.store(true, Ordering::SeqCst);
+                            }
+                        } else {
+                            ui.label(format!(
+                                "Saved {} photo(s).",
+                                b.saved.load(Ordering::SeqCst)
+                            ));
+                        }
+                    }
+                });
+                self.side_bottom_h = strip.response.rect.height();
+                let top = ui.cursor().top();
+                let mut preview_h = 0.0;
+                let mut preview_bottom = None;
+                let view_h = ui.available_height();
+                self.preview_aspect = 0.0;
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     ui.heading("Detection");
                     changed |= ui
@@ -567,11 +638,21 @@ impl eframe::App for App {
                                 .and_then(|i| self.model.selected_entry()?.items.get(i).copied())
                                 .unwrap_or(item);
                             if let Some(tex) = self.crop_preview(&ctx, item) {
-                                ui.add(
-                                    egui::Image::new(&tex)
-                                        .max_size(Vec2::new(ui.available_width(), 260.0))
-                                        .maintain_aspect_ratio(true),
-                                );
+                                let w = ui.available_width();
+                                let t = tex.size_vec2();
+                                self.preview_aspect = (t.y / t.x).min(1.6);
+                                // Never taller than the space left, so nothing below is pushed out.
+                                let above = ui.cursor().top() - top;
+                                let max_h =
+                                    (view_h - above - self.side_below_h - 8.0).clamp(80.0, w * 1.6);
+                                let r = ui
+                                    .add(
+                                        egui::Image::new(&tex)
+                                            .fit_to_exact_size(Vec2::new(w, max_h)),
+                                    )
+                                    .rect;
+                                preview_h = r.height();
+                                preview_bottom = Some(r.bottom());
                             }
                         }
                     } else {
@@ -598,40 +679,16 @@ impl eframe::App for App {
                     }
                     ui.separator();
 
-                    let n = self.model.entries.iter().filter(|e| e.checked).count();
-                    let running = self
-                        .batch
-                        .as_ref()
-                        .is_some_and(|b| !b.finished.load(Ordering::SeqCst));
-                    if ui
-                        .add_enabled(
-                            n > 0 && !running,
-                            egui::Button::new(format!("Process {n} checked scan(s)")),
-                        )
-                        .clicked()
+                    if let Some(b) = &self.batch
+                        && b.finished.load(Ordering::SeqCst)
                     {
-                        self.start_batch(&ctx);
-                    }
-                    if let Some(b) = &self.batch {
-                        let done = b.done.load(Ordering::SeqCst);
-                        ui.add(
-                            egui::ProgressBar::new(done as f32 / b.total as f32)
-                                .text(format!("{done}/{}", b.total)),
-                        );
-                        if running {
-                            if ui.button("Cancel").clicked() {
-                                b.cancel.store(true, Ordering::SeqCst);
-                            }
-                        } else {
-                            ui.label(format!(
-                                "Saved {} photo(s).",
-                                b.saved.load(Ordering::SeqCst)
-                            ));
-                            for e in b.errors.lock().unwrap().iter() {
-                                ui.colored_label(Color32::LIGHT_RED, e);
-                            }
+                        for e in b.errors.lock().unwrap().iter() {
+                            ui.colored_label(Color32::LIGHT_RED, e);
                         }
                     }
+                    let bottom = ui.min_rect().bottom();
+                    self.side_fixed_h = bottom - top - preview_h;
+                    self.side_below_h = preview_bottom.map_or(0.0, |b| bottom - b);
                 });
             });
         if reset {

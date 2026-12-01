@@ -6,6 +6,11 @@ project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+- GUI: the Process button is larger and always visible, pinned to the bottom of the side panel.
+- GUI: the crop preview scales with the width of the side panel and never pushes the other
+  settings out of view.
+
 ## [0.1.3] - 2026-12-01
 
 ### Fixed
