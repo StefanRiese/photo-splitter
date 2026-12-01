@@ -93,6 +93,9 @@ Photos are resampled once, directly from the original scan data:
 | `--min-size` | `0.08` | minimum photo side as a fraction of the scan's shorter side |
 | `--inset` | `3` | pixels trimmed from each photo edge |
 | `--background` | auto | scanner bed colour as hex; auto = median of the scan border |
+| `--no-edges` | off | don't use brightness edges (they find light photos on a light bed) |
+| `--no-split` | off | don't try to separate touching photos |
+| `--no-refine` | off | don't refine rectangles on the full-resolution scan |
 | `--dry-run` | off | detect and report only |
 
 ## GUI
@@ -102,17 +105,29 @@ would be split, adjust the settings until the rectangles fit, then process the c
 
 ## How it works
 
-1. The scan is downscaled for detection and the bed colour is estimated from its border.
-2. Pixels that differ from the bed colour form a mask, cleaned with morphological open/close.
-3. Connected blobs are labelled; each blob's convex hull gets a minimum-area rotated rectangle.
-4. The rectangle is mapped to full resolution and sampled bilinearly into an upright image.
+1. The scan is downscaled for detection. The scanner bed colour is fitted as a smooth plane to
+   the scan border (so lid gradients are handled and photos touching the scan edge are ignored).
+2. Photo pixels are found by colour difference from the bed and, for light photos on a light
+   bed, by brightness edges. Edge outlines are closed and filled; dust and loose lines are removed.
+3. Connected blobs are labelled. A blob that is not rectangular is checked for several touching
+   photos: it is eroded until it falls apart, and the parts are grown back.
+4. Each blob gets a minimum-area rotated rectangle. Implausible ones are dropped (tiny, very
+   elongated such as rulers or lid edges, mostly empty, nested inside a bigger one).
+5. Every rectangle is refined on the full-resolution scan: each side is located by its strongest
+   bed-to-photo transition and the four sides (and the tilt) are re-fitted, typically to well
+   under a pixel.
+6. The photo is resampled once from the original scan into an upright image.
 
 ## Limitations
 
-- Photos with white borders on a white scanner bed are hard to tell apart from the bed;
-  a dark background (open lid on a dark surface, or a black sheet) works best.
-- Photos that touch each other merge into one blob. The tool warns about non-rectangular
-  blobs; leave a small gap between photos or correct the rectangles in the GUI.
+- Photos that are *exactly* as light as the bed with no shadow at all cannot be seen; a dark
+  lid/background works best.
+- Touching photos are separated when they meet at a corner or along a short stretch. Photos
+  that overlap along a long edge, or lie side by side without any gap and with equal height,
+  stay one rectangle (flagged with `⚠`); correct them with the GUI rectangle editor.
+- Where one photo covers part of another, the hidden part cannot be known, so the dividing line
+  between the two is an estimate.
+- Only the first image of multi-page TIFFs is used.
 
 ## License
 

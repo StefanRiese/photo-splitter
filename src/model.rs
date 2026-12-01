@@ -62,15 +62,25 @@ pub struct Settings {
     pub min_size: f32,
     pub bg_auto: bool,
     pub bg: [u8; 3],
+    /// Use brightness edges (light photos on a light bed).
+    pub edges: bool,
+    /// Separate touching photos.
+    pub split: bool,
+    /// Refine rectangles on the full-resolution scan.
+    pub refine: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
+        let d = DetectOptions::default();
         Settings {
-            threshold: 28,
-            min_size: 0.08,
+            threshold: d.threshold,
+            min_size: d.min_size,
             bg_auto: true,
             bg: [255, 255, 255],
+            edges: d.edges,
+            split: d.split,
+            refine: d.refine,
         }
     }
 }
@@ -81,6 +91,9 @@ impl Settings {
             threshold: self.threshold,
             min_size: self.min_size,
             background: (!self.bg_auto).then_some(self.bg),
+            edges: self.edges,
+            split: self.split,
+            refine: self.refine,
             ..Default::default()
         }
     }
@@ -644,8 +657,10 @@ mod tests {
         s.bg_auto = false;
         s.bg = [1, 2, 3];
         s.threshold = 50;
+        s.split = false;
         let o = s.opts();
         assert_eq!((o.background, o.threshold), (Some([1, 2, 3]), 50));
+        assert!(o.edges && o.refine && !o.split);
     }
 
     // ---- file list

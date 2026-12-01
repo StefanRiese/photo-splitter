@@ -1,15 +1,19 @@
 //! Locating photos inside a flatbed scan.
 //!
-//! Strategy: estimate the scanner-bed colour from the image border, mark every
-//! pixel that differs from it, clean the mask up morphologically, label the
-//! connected blobs and fit a minimum-area rotated rectangle around each blob.
+//! Pipeline (on a downscaled copy of the scan): estimate the bed colour as a smooth plane,
+//! mark photo pixels by colour difference and by edge lines, close/fill/clean the mask,
+//! label blobs, split blobs that look like several touching photos, fit a rotated rectangle to
+//! every blob, drop implausible ones, and finally refine every rectangle on the full-resolution
+//! scan.
+
+mod bed;
+mod mask;
+mod refine;
+mod split;
 
 use image::{GrayImage, Luma, RgbImage};
 use imageproc::{
-    distance_transform::Norm,
-    filter::gaussian_blur_f32,
     geometry::{convex_hull, min_area_rect},
-    morphology::{close, open},
     point::Point,
     region_labelling::{Connectivity, connected_components},
 };
@@ -40,14 +44,25 @@ impl PhotoRect {
 
 #[derive(Debug, Clone)]
 pub struct DetectOptions {
-    /// Per-channel difference from the background that counts as "photo".
+    /// Colour difference (0-255) from the bed that counts as "photo".
     pub threshold: u8,
     /// Minimum photo side as fraction of the shorter scan side.
     pub min_size: f32,
     /// Working resolution: longest side the scan is downscaled to for detection.
     pub work_size: u32,
-    /// Explicit background colour; `None` = estimate from the border.
+    /// Explicit background colour; `None` = fit from the scan border.
     pub background: Option<[u8; 3]>,
+    /// Also use brightness edges, which finds light photos on a light bed.
+    pub edges: bool,
+    /// Try to separate photos that touch each other.
+    pub split: bool,
+    /// Refine the rectangles on the full-resolution scan.
+    pub refine: bool,
+    /// Blobs that fill less of their rectangle than this are dropped as junk. Lower values keep
+    /// merged photo clusters (reported with a low `fill`) instead of losing them.
+    pub min_fill: f32,
+    /// Blobs more elongated than this (long/short side) are dropped (rulers, lid edges).
+    pub max_aspect: f32,
 }
 
 impl Default for DetectOptions {
@@ -57,144 +72,198 @@ impl Default for DetectOptions {
             min_size: 0.08,
             work_size: 1000,
             background: None,
+            edges: true,
+            split: true,
+            refine: true,
+            min_fill: 0.35,
+            max_aspect: 12.0,
         }
     }
 }
 
-/// Median colour of a thin frame around the image.
-pub fn estimate_background(img: &RgbImage) -> [u8; 3] {
-    let (w, h) = img.dimensions();
-    let t = (w.min(h) / 100).max(1);
-    let mut ch: [Vec<u8>; 3] = Default::default();
-    let mut push = |x: u32, y: u32| {
-        let p = img.get_pixel(x, y).0;
-        for c in 0..3 {
-            ch[c].push(p[c]);
-        }
+/// Rectangle fitted to a blob, in downscaled coordinates.
+struct Fit {
+    rect: PhotoRect,
+    /// Blob pixels / rectangle area.
+    fill: f32,
+}
+
+/// Fit a rotated rectangle around the foreground of `mask`; `origin` is its position in the
+/// full mask.
+fn fit_blob(mask: &GrayImage, origin: (u32, u32)) -> Option<Fit> {
+    let (w, h) = mask.dimensions();
+    let on = |x: i64, y: i64| {
+        x >= 0
+            && y >= 0
+            && x < w as i64
+            && y < h as i64
+            && mask.get_pixel(x as u32, y as u32).0[0] != 0
     };
-    for y in 0..h {
-        for x in 0..w {
-            if x < t || y < t || x >= w - t || y >= h - t {
-                push(x, y);
-            }
+    let mut pts = Vec::new();
+    let mut count = 0u32;
+    for (x, y, p) in mask.enumerate_pixels() {
+        if p.0[0] == 0 {
+            continue;
+        }
+        count += 1;
+        let (xi, yi) = (x as i64, y as i64);
+        if !(on(xi - 1, yi) && on(xi + 1, yi) && on(xi, yi - 1) && on(xi, yi + 1)) {
+            pts.push(Point::new((x + origin.0) as i32, (y + origin.1) as i32));
         }
     }
-    let mut out = [0u8; 3];
-    for c in 0..3 {
-        ch[c].sort_unstable();
-        out[c] = ch[c][ch[c].len() / 2];
+    if pts.len() < 4 {
+        return None;
     }
-    out
-}
-
-/// Foreground mask (255 = photo) at the given image's resolution.
-pub fn foreground_mask(img: &RgbImage, bg: [u8; 3], threshold: u8) -> GrayImage {
-    let blurred = image::DynamicImage::ImageRgb8(img.clone())
-        .blur(1.5)
-        .to_rgb8();
-    GrayImage::from_fn(img.width(), img.height(), |x, y| {
-        let p = blurred.get_pixel(x, y).0;
-        let d = (0..3).map(|c| p[c].abs_diff(bg[c])).max().unwrap();
-        Luma([if d > threshold { 255 } else { 0 }])
+    let hull = convex_hull(pts);
+    if hull.len() < 3 {
+        return None;
+    }
+    let corners = min_area_rect(&hull).map(|p| (p.x as f32, p.y as f32));
+    let e1 = (corners[1].0 - corners[0].0, corners[1].1 - corners[0].1);
+    let e2 = (corners[2].0 - corners[1].0, corners[2].1 - corners[1].1);
+    let (l1, l2) = (e1.0.hypot(e1.1), e2.0.hypot(e2.1));
+    // The edge closest to horizontal is the "width": photos stay upright as scanned, only
+    // the slight tilt is corrected, never a 90-degree turn.
+    let (mut u, wlen, hlen) = if e1.0.abs() >= e1.1.abs() {
+        (e1, l1, l2)
+    } else {
+        (e2, l2, l1)
+    };
+    let ulen = u.0.hypot(u.1).max(1e-6);
+    u = (u.0 / ulen, u.1 / ulen);
+    if u.0 < 0.0 {
+        u = (-u.0, -u.1);
+    }
+    // Hull corners are pixel centres; the photo covers half a pixel more on every side.
+    let (wlen, hlen) = (wlen + 1.0, hlen + 1.0);
+    let cx = corners.iter().map(|p| p.0).sum::<f32>() / 4.0;
+    let cy = corners.iter().map(|p| p.1).sum::<f32>() / 4.0;
+    Some(Fit {
+        rect: PhotoRect {
+            center: (cx, cy),
+            u,
+            v: (-u.1, u.0),
+            width: wlen,
+            height: hlen,
+            fill: 1.0,
+            quarters: 0,
+        },
+        fill: (count as f32 / (wlen * hlen).max(1.0)).min(1.0),
     })
 }
 
 pub fn detect(img: &RgbImage, opts: &DetectOptions) -> Vec<PhotoRect> {
     let (fw, fh) = img.dimensions();
+    if fw < 8 || fh < 8 {
+        return vec![];
+    }
     let scale = (opts.work_size as f32 / fw.max(fh) as f32).min(1.0);
     let small = if scale < 1.0 {
         image::imageops::resize(
             img,
-            (fw as f32 * scale).round() as u32,
-            (fh as f32 * scale).round() as u32,
+            (fw as f32 * scale).round().max(8.0) as u32,
+            (fh as f32 * scale).round().max(8.0) as u32,
             image::imageops::FilterType::Triangle,
         )
     } else {
         img.clone()
     };
+    let (sw, sh) = small.dimensions();
 
-    let bg = opts
-        .background
-        .unwrap_or_else(|| estimate_background(&small));
-    let mut mask = foreground_mask(&small, bg, opts.threshold);
-    // Remove dust/speckle, then bridge gaps inside photos (e.g. bright sky
-    // matching the bed colour). Radii are relative to the working resolution.
-    let r = |f: f32| {
-        ((small.width().max(small.height()) as f32 * f).round() as u32).clamp(1, 255) as u8
+    let bed = match opts.background {
+        Some(c) => bed::Bed::flat(c),
+        None => bed::Bed::estimate(&small, opts.threshold as f32),
     };
-    mask = open(&mask, Norm::LInf, r(0.003));
-    mask = close(&mask, Norm::LInf, r(0.007));
-    mask = gaussian_blur_f32(&mask, 0.8);
-    for p in mask.pixels_mut() {
-        p.0[0] = if p.0[0] > 127 { 255 } else { 0 };
-    }
+    let mask = mask::build(&small, &bed, opts);
 
+    // Label blobs and gather their bounding boxes.
     let labels = connected_components(&mask, Connectivity::Eight, Luma([0u8]));
     let n = labels.pixels().map(|p| p.0[0]).max().unwrap_or(0) as usize;
-    let mut points: Vec<Vec<Point<i32>>> = vec![Vec::new(); n + 1];
-    let mut areas = vec![0u32; n + 1];
+    let mut bbox = vec![(u32::MAX, u32::MAX, 0u32, 0u32); n + 1];
+    let mut area = vec![0u32; n + 1];
     for (x, y, p) in labels.enumerate_pixels() {
         let l = p.0[0] as usize;
         if l == 0 {
             continue;
         }
-        areas[l] += 1;
-        // Only boundary-ish pixels matter for the hull; keep every 1px edge.
-        let edge = x == 0
-            || y == 0
-            || x + 1 == labels.width()
-            || y + 1 == labels.height()
-            || [(x - 1, y), (x + 1, y), (x, y - 1), (x, y + 1)]
-                .iter()
-                .any(|&(nx, ny)| labels.get_pixel(nx, ny).0[0] as usize != l);
-        if edge {
-            points[l].push(Point::new(x as i32, y as i32));
+        area[l] += 1;
+        let b = &mut bbox[l];
+        *b = (b.0.min(x), b.1.min(y), b.2.max(x), b.3.max(y));
+    }
+
+    let min_side = opts.min_size * sw.min(sh) as f32;
+    let min_area = (min_side * min_side * 0.5) as u32;
+    let mut fits: Vec<Fit> = Vec::new();
+    for l in 1..=n {
+        if area[l] < min_area {
+            continue;
+        }
+        let (x0, y0, x1, y1) = bbox[l];
+        let blob = GrayImage::from_fn(x1 - x0 + 1, y1 - y0 + 1, |x, y| {
+            Luma([if labels.get_pixel(x + x0, y + y0).0[0] as usize == l {
+                255
+            } else {
+                0
+            }])
+        });
+        let pieces = if opts.split {
+            let fill_of = |m: &GrayImage| fit_blob(m, (0, 0)).map_or(0.0, |f| f.fill);
+            split::split(&blob, min_area, 3, &fill_of)
+        } else {
+            vec![blob]
+        };
+        for piece in pieces {
+            if split::area(&piece) >= min_area
+                && let Some(f) = fit_blob(&piece, (x0, y0))
+            {
+                fits.push(f);
+            }
         }
     }
 
-    let min_side = opts.min_size * small.width().min(small.height()) as f32;
-    let mut rects = Vec::new();
-    for l in 1..=n {
-        if points[l].len() < 4 {
-            continue;
-        }
-        let hull = convex_hull(std::mem::take(&mut points[l]));
-        if hull.len() < 3 {
-            continue;
-        }
-        let rect = min_area_rect(&hull);
-        let c: Vec<(f32, f32)> = rect.iter().map(|p| (p.x as f32, p.y as f32)).collect();
-        let e1 = (c[1].0 - c[0].0, c[1].1 - c[0].1);
-        let e2 = (c[2].0 - c[1].0, c[2].1 - c[1].1);
-        let (l1, l2) = (e1.0.hypot(e1.1), e2.0.hypot(e2.1));
-        if l1.min(l2) < min_side {
-            continue;
-        }
-        // Pick the edge closest to horizontal as "width" so photos stay upright
-        // as scanned (we only correct the slight tilt, never rotate by 90°).
-        let (mut u, wlen, _, hlen) = if e1.0.abs() >= e1.1.abs() {
-            (e1, l1, e2, l2)
-        } else {
-            (e2, l2, e1, l1)
-        };
-        u = (u.0 / wlen, u.1 / wlen);
-        if u.0 < 0.0 {
-            u = (-u.0, -u.1);
-        }
-        // v is exactly perpendicular to u and points down.
-        let v = (-u.1, u.0);
-        let cx = c.iter().map(|p| p.0).sum::<f32>() / 4.0;
-        let cy = c.iter().map(|p| p.1).sum::<f32>() / 4.0;
-        rects.push(PhotoRect {
-            center: (cx / scale, cy / scale),
-            u,
-            v,
-            width: wlen / scale,
-            height: hlen / scale,
-            fill: areas[l] as f32 / (l1 * l2).max(1.0),
-            quarters: 0,
-        });
-    }
+    // Plausibility filter: size, shape, and "the whole scan is one blob" (bed estimate failed).
+    fits.retain(|f| {
+        let (a, b) = (
+            f.rect.width.max(f.rect.height),
+            f.rect.width.min(f.rect.height),
+        );
+        b >= min_side
+            && a / b <= opts.max_aspect
+            && f.fill >= opts.min_fill
+            && a * b < 0.97 * (sw * sh) as f32
+    });
+    // Nested duplicates: drop a small rectangle that sits inside a bigger one.
+    let keep: Vec<bool> = (0..fits.len())
+        .map(|i| {
+            !(0..fits.len()).any(|j| {
+                j != i
+                    && fits[j].rect.width * fits[j].rect.height
+                        > 1.3 * fits[i].rect.width * fits[i].rect.height
+                    && fits[j].rect.contains(fits[i].rect.center)
+            })
+        })
+        .collect();
+    let mut fits: Vec<Fit> = fits
+        .into_iter()
+        .zip(keep)
+        .filter_map(|(f, k)| k.then_some(f))
+        .collect();
+
+    // Back to full resolution, then refine against the original pixels.
+    let window = (6.0 / scale).max(6.0);
+    let mut rects: Vec<PhotoRect> = fits
+        .drain(..)
+        .map(|f| {
+            let mut r = f.rect.scaled(1.0 / scale);
+            r.fill = f.fill;
+            if opts.refine {
+                refine::refine(img, &bed, &r, window)
+            } else {
+                r
+            }
+        })
+        .collect();
+
     // Reading order: top-to-bottom, then left-to-right.
     rects.sort_by(|a, b| {
         let band = a.height.min(b.height) / 2.0;
@@ -281,82 +350,6 @@ impl PhotoRect {
             width: self.width * s,
             height: self.height * s,
             ..*self
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use image::Rgb;
-
-    /// White bed with filled, rotated, textured rectangles.
-    fn synthetic(rects: &[PhotoRect]) -> RgbImage {
-        let mut img = RgbImage::from_pixel(1600, 1100, Rgb([250, 250, 250]));
-        for (n, r) in rects.iter().enumerate() {
-            for y in 0..img.height() {
-                for x in 0..img.width() {
-                    let p = r.to_local((x as f32, y as f32));
-                    if p.0.abs() < r.width / 2.0 && p.1.abs() < r.height / 2.0 {
-                        let g = 60 + (n as u32 * 40) as u8 + ((p.0 / 20.0).sin() * 30.0) as u8;
-                        img.put_pixel(x, y, Rgb([g, 90, 140]));
-                    }
-                }
-            }
-        }
-        img
-    }
-
-    #[test]
-    fn finds_tilted_photos() {
-        let truth = [
-            PhotoRect::new((420.0, 380.0), 500.0, 380.0, 4.0),
-            PhotoRect::new((1100.0, 400.0), 420.0, 560.0, -6.0),
-            PhotoRect::new((600.0, 910.0), 600.0, 330.0, 1.5),
-        ];
-        let found = detect(&synthetic(&truth), &DetectOptions::default());
-        assert_eq!(found.len(), 3);
-        for t in &truth {
-            let m = found
-                .iter()
-                .find(|f| (f.center.0 - t.center.0).hypot(f.center.1 - t.center.1) < 15.0)
-                .expect("photo not found");
-            assert!(
-                (m.width - t.width).abs() < 12.0,
-                "{} vs {}",
-                m.width,
-                t.width
-            );
-            assert!(
-                (m.height - t.height).abs() < 12.0,
-                "h {} vs {} (w {} vs {}, ang {} vs {})",
-                m.height,
-                t.height,
-                m.width,
-                t.width,
-                m.angle_deg(),
-                t.angle_deg()
-            );
-            assert!((m.angle_deg() - t.angle_deg()).abs() < 1.0);
-            assert!(m.fill > 0.9);
-        }
-    }
-
-    #[test]
-    fn empty_scan_yields_nothing() {
-        let img = RgbImage::from_pixel(800, 600, Rgb([255, 255, 255]));
-        assert!(detect(&img, &DetectOptions::default()).is_empty());
-    }
-
-    #[test]
-    fn extraction_is_upright() {
-        let truth = PhotoRect::new((400.0, 300.0), 300.0, 200.0, 7.0);
-        let img = synthetic(&[truth]);
-        let crop = crate::extract::extract(&img, &truth, 0.0);
-        assert_eq!((crop.width(), crop.height()), (300, 200));
-        // Interior is photo-coloured right up to the corners (blue channel 140).
-        for (x, y) in [(3, 3), (296, 3), (3, 196), (296, 196)] {
-            assert_eq!(crop.get_pixel(x, y).0[2], 140);
         }
     }
 }

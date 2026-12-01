@@ -470,6 +470,21 @@ impl eframe::App for App {
                             .color_edit_button_srgb(&mut self.model.settings.bg)
                             .changed();
                     }
+                    changed |= ui
+                        .checkbox(
+                            &mut self.model.settings.edges,
+                            "Edges (light photos on light bed)",
+                        )
+                        .changed();
+                    changed |= ui
+                        .checkbox(&mut self.model.settings.split, "Split touching photos")
+                        .changed();
+                    changed |= ui
+                        .checkbox(
+                            &mut self.model.settings.refine,
+                            "Refine edges (full resolution)",
+                        )
+                        .changed();
                     ui.add(egui::Slider::new(&mut self.inset, 0.0..=30.0).text("inset px"));
                     ui.small("Photos edited by hand keep their rectangles when settings change.");
                     ui.separator();

@@ -18,6 +18,15 @@ project uses [Semantic Versioning](https://semver.org/).
 - Output format "same as scan" (new default).
 
 ### Improved
+- Detection (all verified on hard synthetic scans in `tests/detection.rs`):
+  - rectangles are refined on the full-resolution scan: sizes within a pixel, tilt within 0.1°
+    (was ~1.5% too large);
+  - touching photos are separated (distance-transform splitting);
+  - light photos on a light bed are found through brightness edges, with enclosed regions filled;
+  - the bed colour is a smooth plane fitted to the scan border: handles lid gradients and photos
+    touching the scan edge;
+  - dust, lid edges/rulers, nested duplicates and tiny stickers are filtered out;
+  - detection stages can be switched off (`--no-edges`, `--no-split`, `--no-refine`, GUI checkboxes).
 - Image quality: single bicubic resampling from the original data, pixel-exact copy of untilted
   photos, 16-bit scans stay 16-bit (PNG/TIFF), ICC profile and DPI carried over, JPEG output
   without chroma subsampling, TIFF output with LZW compression.

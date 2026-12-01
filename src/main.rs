@@ -50,6 +50,18 @@ struct Cli {
     #[arg(long, default_value_t = 0.08)]
     min_size: f32,
 
+    /// Don't use brightness edges (they find light photos on a light bed)
+    #[arg(long)]
+    no_edges: bool,
+
+    /// Don't try to separate touching photos
+    #[arg(long)]
+    no_split: bool,
+
+    /// Don't refine the rectangles on the full-resolution scan
+    #[arg(long)]
+    no_refine: bool,
+
     /// Pixels trimmed from every photo edge (removes bed fringe)
     #[arg(long, default_value_t = 3.0)]
     inset: f32,
@@ -85,6 +97,9 @@ fn process(file: &Path, cli: &Cli) -> Result<usize> {
         threshold: cli.threshold,
         min_size: cli.min_size,
         background: cli.background,
+        edges: !cli.no_edges,
+        split: !cli.no_split,
+        refine: !cli.no_refine,
         ..Default::default()
     };
     let mut rects = detect(&scan.rgb8(), &opts);
