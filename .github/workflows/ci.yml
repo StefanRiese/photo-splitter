@@ -67,7 +67,14 @@ jobs:
         run: |
           cargo build --release
           Compress-Archive target/release/photo-splitter.exe, target/release/photo-splitter-gui.exe photo-splitter-${{ matrix.name }}.zip
+      - name: Release notes from CHANGELOG.md
+        shell: bash
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          awk -v v="$VERSION" '/^## \[/ {p = index($0, "[" v "]") > 0; next} p' CHANGELOG.md | sed '/./,$!d' > RELEASE_NOTES.md
+          if [ ! -s RELEASE_NOTES.md ]; then echo "See CHANGELOG.md" > RELEASE_NOTES.md; fi
       - uses: softprops/action-gh-release@v3
         with:
+          body_path: RELEASE_NOTES.md
           files: |
             photo-splitter-${{ matrix.name }}.*
