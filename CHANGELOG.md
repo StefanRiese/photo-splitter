@@ -6,6 +6,8 @@ project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-01
+
 ### Added
 - Detection of multiple, slightly tilted photos in a scan.
 - Deskewing and cropping of each photo into its own file (JPG, PNG, TIFF).
