@@ -113,6 +113,8 @@ struct App {
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
     current: Option<Current>,
+    /// Scan whose decode is currently in flight.
+    loading: Option<PathBuf>,
     crop_tex: Option<(String, egui::TextureHandle)>,
     zoom: f32,
     pan: Vec2,
@@ -141,6 +143,7 @@ impl App {
             tx,
             rx,
             current: None,
+            loading: None,
             crop_tex: None,
             zoom: 1.0,
             pan: Vec2::ZERO,
@@ -254,6 +257,9 @@ impl App {
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
                 Msg::Loaded { path, img } => {
+                    if self.loading.as_ref() == Some(&path) {
+                        self.loading = None;
+                    }
                     if self.selected.map(|i| &self.entries[i].path) != Some(&path) {
                         continue;
                     }
@@ -309,6 +315,9 @@ impl App {
                     e.state = State::Done;
                 }
                 Msg::Failed { path, err } => {
+                    if self.loading.as_ref() == Some(&path) {
+                        self.loading = None;
+                    }
                     if let Some(e) = self.entries.iter_mut().find(|e| e.path == path) {
                         e.state = State::Failed(err);
                     }
@@ -473,12 +482,10 @@ impl eframe::App for App {
                 && !matches!(self.entries[i].state, State::Failed(_))
             {
                 self.current = None;
-                // Avoid respawning every frame.
-                if self.entries[i].state != State::Busy {
+                // One decode per scan: `loading` stops us respawning every frame.
+                if self.loading.as_ref() != Some(&path) {
+                    self.loading = Some(path.clone());
                     self.spawn_load(&ctx, path);
-                    if self.entries[i].state == State::Pending {
-                        self.entries[i].state = State::Busy;
-                    }
                 }
             }
         }
@@ -935,6 +942,12 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "photo-splitter",
         options,
-        Box::new(|_cc| Ok(Box::new(App::new()))),
+        Box::new(|_cc| {
+            let mut app = App::new();
+            // Files/folders given on the command line are opened right away.
+            let args: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
+            app.add_paths(&args);
+            Ok(Box::new(app))
+        }),
     )
 }
