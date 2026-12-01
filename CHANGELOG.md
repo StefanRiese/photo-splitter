@@ -6,6 +6,10 @@ project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+- TIFF scans with YCbCr colour (common from scanner software) no longer fail with
+  "does not support the color type unknown(24)"; they are decoded and converted to RGB.
+
 ## [0.1.2] - 2026-12-01
 
 ### Changed

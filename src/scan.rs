@@ -72,9 +72,16 @@ impl Scan {
             .with_context(|| format!("opening {}", path.display()))?
             .with_guessed_format()?;
         let format = reader.format();
-        let mut decoder = reader
-            .into_decoder()
-            .with_context(|| format!("decoding {}", path.display()))?;
+        let mut decoder = match reader.into_decoder() {
+            Ok(d) => d,
+            Err(e) if format == Some(ImageFormat::Tiff) => {
+                // e.g. YCbCr TIFFs, which the `image` crate rejects.
+                return open_tiff_direct(path)
+                    .ok_or(e)
+                    .with_context(|| format!("decoding {}", path.display()));
+            }
+            Err(e) => return Err(e).with_context(|| format!("decoding {}", path.display())),
+        };
         let mut icc = image::ImageDecoder::icc_profile(&mut decoder)
             .ok()
             .flatten();
@@ -211,6 +218,55 @@ pub fn save(
 }
 
 /// The `image` crate does not expose TIFF colour profiles, so read the tag directly.
+/// Fallback TIFF reader for colour types the `image` crate does not handle (YCbCr).
+fn open_tiff_direct(path: &Path) -> Option<Scan> {
+    use tiff::ColorType;
+    use tiff::decoder::{Decoder, DecodingResult};
+    let file = std::io::BufReader::new(std::fs::File::open(path).ok()?);
+    let mut dec = Decoder::new(file).ok()?;
+    let (w, h) = dec.dimensions().ok()?;
+    let color = dec.colortype().ok()?;
+    let icc = dec.get_tag_u8_vec(tiff::tags::Tag::IccProfile).ok();
+    let data = dec.read_image().ok()?;
+    let ycc = |y: f32, cb: f32, cr: f32, max: f32| {
+        let half = (max + 1.0) / 2.0;
+        let (cb, cr) = (cb - half, cr - half);
+        [
+            y + 1.402 * cr,
+            y - 0.344136 * cb - 0.714136 * cr,
+            y + 1.772 * cb,
+        ]
+    };
+    let pixels = match (color, data) {
+        (ColorType::YCbCr(8), DecodingResult::U8(d)) => {
+            let mut out = Vec::with_capacity(d.len());
+            for p in d.as_chunks::<3>().0 {
+                for c in ycc(p[0] as f32, p[1] as f32, p[2] as f32, 255.0) {
+                    out.push(c.round().clamp(0.0, 255.0) as u8);
+                }
+            }
+            Pixels::Rgb8(RgbImage::from_raw(w, h, out)?)
+        }
+        (ColorType::YCbCr(16), DecodingResult::U16(d)) => {
+            let mut out = Vec::with_capacity(d.len());
+            for p in d.as_chunks::<3>().0 {
+                for c in ycc(p[0] as f32, p[1] as f32, p[2] as f32, 65535.0) {
+                    out.push(c.round().clamp(0.0, 65535.0) as u16);
+                }
+            }
+            Pixels::Rgb16(Rgb16Image::from_raw(w, h, out)?)
+        }
+        _ => return None,
+    };
+    let bytes = std::fs::read(path).ok()?;
+    Some(Scan {
+        pixels,
+        icc,
+        dpi: tiff_dpi(&bytes),
+        format: Some(ImageFormat::Tiff),
+    })
+}
+
 fn tiff_icc(path: &Path) -> Option<Vec<u8>> {
     let file = std::io::BufReader::new(std::fs::File::open(path).ok()?);
     let mut dec = tiff::decoder::Decoder::new(file).ok()?;

@@ -168,3 +168,23 @@ fn jpeg_keeps_colour_detail() {
         "{p:?} {q:?}"
     );
 }
+
+#[test]
+fn opens_ycbcr_tiff() {
+    use tiff::encoder::{TiffEncoder, colortype::YCbCr8};
+    let dir = std::env::temp_dir().join("ps_ycbcr_test");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("ycc.tif");
+    // Neutral grey: Y=128, Cb=Cr=128 -> RGB 128.
+    let data = vec![128u8; 8 * 6 * 3];
+    let mut f = std::io::BufWriter::new(std::fs::File::create(&path).unwrap());
+    TiffEncoder::new(&mut f)
+        .unwrap()
+        .write_image::<YCbCr8>(8, 6, &data)
+        .unwrap();
+    drop(f);
+    let scan = photo_splitter::scan::Scan::open(&path).unwrap();
+    let rgb = scan.rgb8();
+    assert_eq!(rgb.dimensions(), (8, 6));
+    assert!(rgb.pixels().all(|p| p.0.iter().all(|&c| c.abs_diff(128) <= 1)));
+}
