@@ -247,9 +247,10 @@ impl App {
             }
         }
         if let Some(i) = self.selected
-            && !self.entries[i].manual {
-                self.spawn_detect(ctx, i, None);
-            }
+            && !self.entries[i].manual
+        {
+            self.spawn_detect(ctx, i, None);
+        }
         self.sel_rect = None;
     }
 
@@ -496,23 +497,25 @@ impl eframe::App for App {
                     && let Some(f) = rfd::FileDialog::new()
                         .add_filter("Images", io::EXTS)
                         .pick_files()
-                    {
-                        self.add_paths(&f);
-                    }
+                {
+                    self.add_paths(&f);
+                }
                 if ui.button("Add folder…").clicked()
-                    && let Some(f) = rfd::FileDialog::new().pick_folder() {
-                        self.add_paths(&[f]);
-                    }
+                    && let Some(f) = rfd::FileDialog::new().pick_folder()
+                {
+                    self.add_paths(&[f]);
+                }
                 if ui.button("Remove selected").clicked()
-                    && let Some(i) = self.selected {
-                        self.entries.remove(i);
-                        self.current = None;
-                        self.select(if self.entries.is_empty() {
-                            None
-                        } else {
-                            Some(i.min(self.entries.len() - 1))
-                        });
-                    }
+                    && let Some(i) = self.selected
+                {
+                    self.entries.remove(i);
+                    self.current = None;
+                    self.select(if self.entries.is_empty() {
+                        None
+                    } else {
+                        Some(i.min(self.entries.len() - 1))
+                    });
+                }
                 if ui.button("Clear").clicked() {
                     self.entries.clear();
                     self.current = None;
@@ -574,9 +577,10 @@ impl eframe::App for App {
                     }
                 });
                 if let Some(i) = clicked
-                    && self.selected != Some(i) {
-                        self.select(Some(i));
-                    }
+                    && self.selected != Some(i)
+                {
+                    self.select(Some(i));
+                }
             });
 
         let mut changed = false;
@@ -688,9 +692,10 @@ impl eframe::App for App {
                     ui.heading("Output");
                     ui.label(self.output.display().to_string());
                     if ui.button("Choose folder…").clicked()
-                        && let Some(f) = rfd::FileDialog::new().pick_folder() {
-                            self.output = f;
-                        }
+                        && let Some(f) = rfd::FileDialog::new().pick_folder()
+                    {
+                        self.output = f;
+                    }
                     egui::ComboBox::from_label("format")
                         .selected_text(self.format.ext())
                         .show_ui(ui, |ui| {
@@ -739,13 +744,12 @@ impl eframe::App for App {
                     }
                 });
             });
-        if reset
-            && let Some(i) = self.selected {
-                self.entries[i].manual = false;
-                self.entries[i].items.clear();
-                self.sel_rect = None;
-                self.spawn_detect(&ctx, i, None);
-            }
+        if reset && let Some(i) = self.selected {
+            self.entries[i].manual = false;
+            self.entries[i].items.clear();
+            self.sel_rect = None;
+            self.spawn_detect(&ctx, i, None);
+        }
         if changed {
             self.settings_changed(&ctx);
         }
@@ -820,13 +824,14 @@ impl App {
                 .map(Drag::Move)
         };
         if resp.drag_started()
-            && let Some(p) = resp.interact_pointer_pos() {
-                let h = hit(&self.entries[si].items, p);
-                self.drag = Some(h.unwrap_or(Drag::Pan));
-                if let Some(Drag::Move(i) | Drag::Corner(i, _)) = &self.drag {
-                    self.sel_rect = Some(*i);
-                }
+            && let Some(p) = resp.interact_pointer_pos()
+        {
+            let h = hit(&self.entries[si].items, p);
+            self.drag = Some(h.unwrap_or(Drag::Pan));
+            if let Some(Drag::Move(i) | Drag::Corner(i, _)) = &self.drag {
+                self.sel_rect = Some(*i);
             }
+        }
         if resp.dragged() {
             let delta = resp.drag_delta();
             let ptr = resp.interact_pointer_pos().map(to_img);
@@ -862,12 +867,13 @@ impl App {
             self.drag = None;
         }
         if resp.clicked()
-            && let Some(p) = resp.interact_pointer_pos() {
-                self.sel_rect = match hit(&self.entries[si].items, p) {
-                    Some(Drag::Move(i) | Drag::Corner(i, _)) => Some(i),
-                    _ => None,
-                };
-            }
+            && let Some(p) = resp.interact_pointer_pos()
+        {
+            self.sel_rect = match hit(&self.entries[si].items, p) {
+                Some(Drag::Move(i) | Drag::Corner(i, _)) => Some(i),
+                _ => None,
+            };
+        }
         if resp.double_clicked() {
             self.zoom = 1.0;
             self.pan = Vec2::ZERO;
@@ -921,11 +927,12 @@ impl App {
     }
 }
 
-fn main() -> eframe::Result {
+/// Open the GUI, optionally with files/folders already added.
+pub fn run(paths: Vec<PathBuf>) -> eframe::Result {
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([1280.0, 800.0])
         .with_title("photo-splitter");
-    if let Ok(icon) = image::load_from_memory(include_bytes!("../../assets/icon.png")) {
+    if let Ok(icon) = image::load_from_memory(include_bytes!("../assets/icon.png")) {
         let icon = icon
             .resize(256, 256, image::imageops::FilterType::Lanczos3)
             .to_rgba8();
@@ -944,9 +951,7 @@ fn main() -> eframe::Result {
         options,
         Box::new(|_cc| {
             let mut app = App::new();
-            // Files/folders given on the command line are opened right away.
-            let args: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
-            app.add_paths(&args);
+            app.add_paths(&paths);
             Ok(Box::new(app))
         }),
     )

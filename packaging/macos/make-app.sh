@@ -1,23 +1,23 @@
 #!/usr/bin/env bash
-# Builds "Photo Splitter.app" (with icon) from the release GUI binary. Run on macOS.
+# Builds "Photo Splitter.app" (with icon) from the release release binary. Run on macOS.
 # Usage: packaging/macos/make-app.sh [target-triple]
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
 TARGET="${1:-}"
 if [ -n "$TARGET" ]; then
-  cargo build --release --bin photo-splitter-gui --target "$TARGET"
-  BIN="target/$TARGET/release/photo-splitter-gui"
+  cargo build --release --bin photo-splitter --target "$TARGET"
+  BIN="target/$TARGET/release/photo-splitter"
 else
-  cargo build --release --bin photo-splitter-gui
-  BIN="target/release/photo-splitter-gui"
+  cargo build --release --bin photo-splitter
+  BIN="target/release/photo-splitter"
 fi
 
 VERSION=$(grep -m1 '^version' Cargo.toml | sed 's/.*"\(.*\)"/\1/')
 APP="target/Photo Splitter.app"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-cp "$BIN" "$APP/Contents/MacOS/photo-splitter-gui"
+cp "$BIN" "$APP/Contents/MacOS/photo-splitter"
 cp assets/icon.icns "$APP/Contents/Resources/icon.icns"
 
 cat > "$APP/Contents/Info.plist" <<PLIST
@@ -28,7 +28,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>CFBundleName</key><string>Photo Splitter</string>
   <key>CFBundleDisplayName</key><string>Photo Splitter</string>
   <key>CFBundleIdentifier</key><string>io.github.stefanriese.photo-splitter</string>
-  <key>CFBundleExecutable</key><string>photo-splitter-gui</string>
+  <key>CFBundleExecutable</key><string>photo-splitter</string>
   <key>CFBundleIconFile</key><string>icon</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>$VERSION</string>

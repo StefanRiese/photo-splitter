@@ -1,3 +1,10 @@
+// On Windows the binary is a GUI-subsystem program (no console window when double-clicked);
+// CLI mode re-attaches to the parent console, see `attach_console`.
+#![cfg_attr(all(windows, feature = "gui"), windows_subsystem = "windows")]
+
+#[cfg(feature = "gui")]
+mod gui;
+
 use anyhow::{Context, Result, bail};
 use clap::Parser;
 use rayon::prelude::*;
@@ -12,8 +19,11 @@ use photo_splitter::io::{Format, collect, output_name, save};
 #[command(version, about)]
 struct Cli {
     /// Scan files and/or directories containing scans
-    #[arg(required = true)]
     inputs: Vec<PathBuf>,
+
+    /// Open the graphical interface (optionally with the given files/folders)
+    #[arg(long)]
+    gui: bool,
 
     /// Output directory
     #[arg(short, long, default_value = "out")]
@@ -91,8 +101,61 @@ fn process(file: &Path, cli: &Cli) -> Result<usize> {
     Ok(rects.len())
 }
 
+/// Windows GUI-subsystem programs start without a console. For CLI use, attach to the
+/// parent's console and point the standard handles at it so output is visible.
+#[cfg(windows)]
+fn attach_console() {
+    use std::os::windows::io::IntoRawHandle;
+    unsafe extern "system" {
+        fn AttachConsole(process_id: u32) -> i32;
+        fn GetStdHandle(std_handle: u32) -> isize;
+        fn SetStdHandle(std_handle: u32, handle: isize) -> i32;
+    }
+    const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
+    const STD_OUTPUT_HANDLE: u32 = -11i32 as u32;
+    const STD_ERROR_HANDLE: u32 = -12i32 as u32;
+    unsafe {
+        if AttachConsole(ATTACH_PARENT_PROCESS) == 0 {
+            return; // no parent console (e.g. started from Explorer)
+        }
+        for std_handle in [STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+            // Keep redirections (`> file`, pipes); only fill in missing handles.
+            let current = GetStdHandle(std_handle);
+            if current == 0 || current == -1 {
+                if let Ok(f) = std::fs::OpenOptions::new().write(true).open("CONOUT$") {
+                    SetStdHandle(std_handle, f.into_raw_handle() as isize);
+                }
+            }
+        }
+    }
+}
+
 fn main() -> Result<()> {
+    // Started without arguments (double-click, app bundle, shortcut): open the GUI.
+    // macOS may add a `-psn_...` argument when launching an app; ignore it.
+    #[cfg_attr(not(any(windows, feature = "gui")), allow(unused_variables))]
+    let args: Vec<_> = std::env::args_os()
+        .skip(1)
+        .filter(|a| !a.to_string_lossy().starts_with("-psn_"))
+        .collect();
+    #[cfg(windows)]
+    if !args.is_empty() {
+        attach_console();
+    }
+    #[cfg(feature = "gui")]
+    if args.is_empty() {
+        return gui::run(vec![]).map_err(|e| anyhow::anyhow!("GUI failed: {e}"));
+    }
     let cli = Cli::parse();
+    if cli.gui {
+        #[cfg(feature = "gui")]
+        return gui::run(cli.inputs).map_err(|e| anyhow::anyhow!("GUI failed: {e}"));
+        #[cfg(not(feature = "gui"))]
+        bail!("this build has no GUI (compiled without the `gui` feature)");
+    }
+    if cli.inputs.is_empty() {
+        bail!("no input files; pass scans/folders, or use --gui (see --help)");
+    }
     let files = collect(&cli.inputs)?;
     if files.is_empty() {
         bail!("no images found");

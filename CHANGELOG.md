@@ -6,6 +6,15 @@ project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-01
+
+### Changed
+- GUI and CLI are now one binary, `photo-splitter`: no arguments opens the GUI, arguments run
+  the CLI, `--gui` opens the GUI with files preloaded. Release packages contain a single program.
+
+### Fixed
+- Windows: no console window behind the GUI; CLI output still works from a terminal.
+
 ## [0.1.1] - 2026-12-01
 
 ### Fixed

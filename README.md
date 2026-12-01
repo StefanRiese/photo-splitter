@@ -31,17 +31,24 @@ Requires a recent stable Rust toolchain.
 cargo build --release
 ```
 
-Binaries end up in `target/release/`:
+The result is a single binary, `target/release/photo-splitter`:
 
-- `photo-splitter` – command line tool
-- `photo-splitter-gui` – graphical tool
+- started **without arguments** (double-click, shortcut, app bundle) it opens the GUI;
+- started **with arguments** it works as a command line tool;
+- `photo-splitter --gui [files/folders]` opens the GUI with scans already loaded.
 
-CLI only (no GUI dependencies): `cargo build --release --no-default-features --features cli`
+CLI only (no GUI dependencies): `cargo build --release --no-default-features`
+
+On Windows the program is a GUI-subsystem executable so no console window appears when you
+double-click it. In a terminal it attaches to the console to print its output; note that
+`cmd.exe` does not wait for such programs, so use `start /wait photo-splitter.exe ...` in
+batch scripts, or run it from PowerShell/Windows Terminal.
 
 ### macOS app bundle
 
 On macOS, `packaging/macos/make-app.sh` builds `target/Photo Splitter.app` (with the app icon)
-from the GUI binary. The bundle is ad-hoc signed; use your own identity to distribute it.
+from the release binary (it is the same program: opens the GUI when launched from Finder; the CLI is
+`"Photo Splitter.app/Contents/MacOS/photo-splitter"`). The bundle is ad-hoc signed; use your own identity to distribute it.
 
 ### Icon
 
@@ -77,7 +84,7 @@ Output files are named `<scan>_01.jpg`, `<scan>_02.jpg`, … in reading order.
 
 ## GUI
 
-Run `photo-splitter-gui`. Add files or a folder, select a scan in the list to see how it
+Run `photo-splitter` without arguments (or `photo-splitter --gui`). Add files or a folder, select a scan in the list to see how it
 would be split, adjust the settings until the rectangles fit, then process the checked scans.
 
 ## How it works
