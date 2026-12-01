@@ -1,0 +1,16 @@
+# Changelog
+
+All notable changes to this project are documented here.
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the
+project uses [Semantic Versioning](https://semver.org/).
+
+## [Unreleased]
+
+### Added
+- Detection of multiple, slightly tilted photos in a scan.
+- Deskewing and cropping of each photo into its own file (JPG, PNG, TIFF).
+- Command-line tool `photo-splitter` with batch processing and `--dry-run`.
+- GUI `photo-splitter-gui` with file list, split preview, settings and manual rectangle editing.
+- App icon, embedded in the Windows executables and in the macOS app bundle.
+- `packaging/macos/make-app.sh` to build a macOS `.app` bundle.
+- GitHub Actions CI (Linux, Windows, macOS) and release artifacts for version tags.

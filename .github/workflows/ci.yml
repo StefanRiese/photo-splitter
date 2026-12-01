@@ -1,0 +1,71 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Linux GUI dependencies
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libwayland-dev libgtk-3-dev
+      - run: cargo test --release
+      - run: cargo build --release
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: test
+    permissions:
+      contents: write
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-latest
+            name: linux-x86_64
+          - os: windows-latest
+            name: windows-x86_64
+          - os: macos-latest
+            name: macos-arm64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Linux GUI dependencies
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libwayland-dev libgtk-3-dev
+      - name: Package (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            packaging/macos/make-app.sh
+            cargo build --release --bin photo-splitter
+            mkdir dist && cp -R "target/Photo Splitter.app" dist/ && cp target/release/photo-splitter dist/
+            (cd dist && zip -r ../photo-splitter-${{ matrix.name }}.zip .)
+          else
+            cargo build --release
+            mkdir dist && cp target/release/photo-splitter target/release/photo-splitter-gui dist/
+            tar -czf photo-splitter-${{ matrix.name }}.tar.gz -C dist .
+          fi
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          cargo build --release
+          Compress-Archive target/release/photo-splitter.exe, target/release/photo-splitter-gui.exe photo-splitter-${{ matrix.name }}.zip
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            photo-splitter-${{ matrix.name }}.*
