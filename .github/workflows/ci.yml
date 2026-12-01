@@ -24,11 +24,13 @@ jobs:
       - run: cargo build --release
 
   release:
+    # Independent of the test job: tests already ran on the main push, and a
+    # stalled macOS runner must not block the Linux/Windows packages.
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: test
     permissions:
       contents: write
     strategy:
+      fail-fast: false
       matrix:
         include:
           - os: ubuntu-latest
