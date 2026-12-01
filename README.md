@@ -1,5 +1,11 @@
 # photo-splitter
 
+[![CI](https://github.com/StefanRiese/photo-splitter/actions/workflows/ci.yml/badge.svg)](https://github.com/StefanRiese/photo-splitter/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/github/license/StefanRiese/photo-splitter)](LICENSE)
+[![Release](https://img.shields.io/github/v/release/StefanRiese/photo-splitter?include_prereleases)](https://github.com/StefanRiese/photo-splitter/releases)
+![Platforms](https://img.shields.io/badge/platforms-Windows%20%7C%20macOS%20%7C%20Linux-blue)
+![Rust](https://img.shields.io/badge/rust-2024%20edition-orange?logo=rust)
+
 Split flatbed scans that contain several photos into individual, deskewed photos.
 Written in Rust; runs on Windows, macOS and Linux as a command-line tool and as a GUI.
 
