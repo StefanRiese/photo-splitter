@@ -243,11 +243,10 @@ impl App {
                 e.items.clear();
             }
         }
-        if let Some(i) = self.selected {
-            if !self.entries[i].manual {
+        if let Some(i) = self.selected
+            && !self.entries[i].manual {
                 self.spawn_detect(ctx, i, None);
             }
-        }
         self.sel_rect = None;
     }
 
@@ -486,21 +485,19 @@ impl eframe::App for App {
 
         egui::Panel::top("top").show(ui, |ui| {
             ui.horizontal(|ui| {
-                if ui.button("Add files…").clicked() {
-                    if let Some(f) = rfd::FileDialog::new()
+                if ui.button("Add files…").clicked()
+                    && let Some(f) = rfd::FileDialog::new()
                         .add_filter("Images", io::EXTS)
                         .pick_files()
                     {
                         self.add_paths(&f);
                     }
-                }
-                if ui.button("Add folder…").clicked() {
-                    if let Some(f) = rfd::FileDialog::new().pick_folder() {
+                if ui.button("Add folder…").clicked()
+                    && let Some(f) = rfd::FileDialog::new().pick_folder() {
                         self.add_paths(&[f]);
                     }
-                }
-                if ui.button("Remove selected").clicked() {
-                    if let Some(i) = self.selected {
+                if ui.button("Remove selected").clicked()
+                    && let Some(i) = self.selected {
                         self.entries.remove(i);
                         self.current = None;
                         self.select(if self.entries.is_empty() {
@@ -509,7 +506,6 @@ impl eframe::App for App {
                             Some(i.min(self.entries.len() - 1))
                         });
                     }
-                }
                 if ui.button("Clear").clicked() {
                     self.entries.clear();
                     self.current = None;
@@ -570,11 +566,10 @@ impl eframe::App for App {
                         });
                     }
                 });
-                if let Some(i) = clicked {
-                    if self.selected != Some(i) {
+                if let Some(i) = clicked
+                    && self.selected != Some(i) {
                         self.select(Some(i));
                     }
-                }
             });
 
         let mut changed = false;
@@ -685,11 +680,10 @@ impl eframe::App for App {
 
                     ui.heading("Output");
                     ui.label(self.output.display().to_string());
-                    if ui.button("Choose folder…").clicked() {
-                        if let Some(f) = rfd::FileDialog::new().pick_folder() {
+                    if ui.button("Choose folder…").clicked()
+                        && let Some(f) = rfd::FileDialog::new().pick_folder() {
                             self.output = f;
                         }
-                    }
                     egui::ComboBox::from_label("format")
                         .selected_text(self.format.ext())
                         .show_ui(ui, |ui| {
@@ -738,14 +732,13 @@ impl eframe::App for App {
                     }
                 });
             });
-        if reset {
-            if let Some(i) = self.selected {
+        if reset
+            && let Some(i) = self.selected {
                 self.entries[i].manual = false;
                 self.entries[i].items.clear();
                 self.sel_rect = None;
                 self.spawn_detect(&ctx, i, None);
             }
-        }
         if changed {
             self.settings_changed(&ctx);
         }
@@ -819,15 +812,14 @@ impl App {
                 .find(|&i| items[i].rect.contains(to_img(p)))
                 .map(Drag::Move)
         };
-        if resp.drag_started() {
-            if let Some(p) = resp.interact_pointer_pos() {
+        if resp.drag_started()
+            && let Some(p) = resp.interact_pointer_pos() {
                 let h = hit(&self.entries[si].items, p);
                 self.drag = Some(h.unwrap_or(Drag::Pan));
                 if let Some(Drag::Move(i) | Drag::Corner(i, _)) = &self.drag {
                     self.sel_rect = Some(*i);
                 }
             }
-        }
         if resp.dragged() {
             let delta = resp.drag_delta();
             let ptr = resp.interact_pointer_pos().map(to_img);
@@ -862,14 +854,13 @@ impl App {
         if resp.drag_stopped() {
             self.drag = None;
         }
-        if resp.clicked() {
-            if let Some(p) = resp.interact_pointer_pos() {
+        if resp.clicked()
+            && let Some(p) = resp.interact_pointer_pos() {
                 self.sel_rect = match hit(&self.entries[si].items, p) {
                     Some(Drag::Move(i) | Drag::Corner(i, _)) => Some(i),
                     _ => None,
                 };
             }
-        }
         if resp.double_clicked() {
             self.zoom = 1.0;
             self.pan = Vec2::ZERO;
