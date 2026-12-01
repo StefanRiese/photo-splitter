@@ -1,3 +1,5 @@
+<p align="center"><img src="assets/icon.png" alt="photo-splitter icon" width="128"></p>
+
 # photo-splitter
 
 [![CI](https://github.com/StefanRiese/photo-splitter/actions/workflows/ci.yml/badge.svg)](https://github.com/StefanRiese/photo-splitter/actions/workflows/ci.yml)
